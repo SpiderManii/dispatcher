@@ -28,3 +28,17 @@ export function focusRequirement<T extends { done: boolean }>(items: readonly T[
   if (!items || items.length < 2) return null;
   return [...items].reverse().find((item) => !item.done) ?? items[items.length - 1];
 }
+
+const URL_TEXT = /https?:\/\/\S+/gi;
+
+/**
+ * The summary as a name: links and what is left of them (a pasted artifact link, a Slack permalink) say nothing about
+ * the work, so a summary that is only a link reads as none. The first line with real words in it is kept.
+ */
+export function readableSummary(summary: string | null | undefined): string | null {
+  for (const line of (summary ?? "").split(/\r?\n/)) {
+    const text = line.replace(URL_TEXT, " ").replace(/\s+/g, " ").replace(/…$/, "").trim();
+    if ([...text].length >= 4) return text;
+  }
+  return null;
+}

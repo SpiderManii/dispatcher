@@ -133,15 +133,22 @@ import {
   onBranch,
   pushBranch,
   linkedWorktrees,
+  addWorktree,
+  removeWorktree,
+  deleteLocalBranch,
+  worktreesByBranch,
 } from "./workspace-project";
+import { SHARED_BRANCH, closeRefusal, planOpen } from "./branch-lifecycle";
 import { laneWorktrees, worktreeNote } from "./lane-worktrees";
 import { activeCooldown, cooldownFor, cooldownReason, withCooldown, type Cooldown } from "./cooldown";
 import { laneNeeds, needsUser } from "../shared/needs";
-import { requirementTitle } from "../shared/lane-text";
+import { readableSummary, requirementTitle } from "../shared/lane-text";
 import { decideApproval } from "./auto-approve";
 import { CLEANUP_CHECK_MS, cleanupDue, parseCleanupRecord, type CleanupRecord } from "./auto-cleanup";
 import { backupEnvFiles, envFilesOf, safeSegment } from "./env-backup";
 import { assessWorkspace } from "./workspace-cleanup";
+import { reusableWorkspace, runningDuplicate, type AgentRow, type WorkspaceRow } from "./workspace-reuse";
+import { kindNote, kindRefusal, type WorkKind } from "../shared/work-kind";
 import { mapLimit } from "./map-limit";
 import { appendLaneEvent, laneEventStats, recentLaneEvents, type LaneEventKind } from "./events";
 import { archiveBlock, runningTableAgents, slimLedger } from "./ledger-slim";
@@ -240,6 +247,34 @@ async function agentSnapshot(paseo: PaseoApi, agentId: string): Promise<AgentInf
   } catch {
     return null;
   }
+}
+
+/** Last reply per dispatcher, keyed by its last activity, so the page's poll reads the timeline only when it moved. */
+const lastReplyCache = new Map<string, { at: string; text: string | null }>();
+const LAST_REPLY_MAX = 4000;
+
+/**
+ * What the dispatcher said when it ended its turn for the user: the page showed only 「调度员在等你回话」, and the
+ * question itself had to be read in the session. Read only for an idle dispatcher Paseo marks for attention.
+ */
+async function dispatcherLastReply(paseo: PaseoApi, agent: AgentInfo | null): Promise<string | null> {
+  if (!agent || !agent.requiresAttention || !(agent.status === "idle" || agent.status === "closed")) return null;
+  const at = agent.lastActivityAt ?? "";
+  const cached = lastReplyCache.get(agent.id);
+  if (cached && cached.at === at) return cached.text;
+  let text: string | null = null;
+  try {
+    const page = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 30 });
+    const replies = (page.entries ?? []).filter(
+      (entry) => entry.item.type === "assistant_message" && !entry.item.text.startsWith("[System Error]"),
+    );
+    const last = replies[replies.length - 1]?.item;
+    text = last && last.type === "assistant_message" ? last.text.trim().slice(0, LAST_REPLY_MAX) || null : null;
+  } catch {
+    return cached?.text ?? null;
+  }
+  lastReplyCache.set(agent.id, { at, text });
+  return text;
 }
 
 async function agentStatus(paseo: PaseoApi, agentId: string): Promise<string | null> {
@@ -475,7 +510,8 @@ function writeBoards(registry: Registry, state: State): void {
 }
 
 function summarize(task: string | undefined): string | null {
-  const line = task?.trim().split(/\r?\n/)[0]?.trim();
+  // A task that opens with a pasted link is summarized by its first line with words in it, not by the link.
+  const line = readableSummary(task) ?? task?.trim().split(/\r?\n/)[0]?.trim();
   if (!line) return null;
   return line.length > 60 ? `${line.slice(0, 60)}…` : line;
 }
@@ -524,7 +560,7 @@ function landingNote(projects: readonly LaneProject[]): string {
   const held = projects.filter((project) => landingOf(project));
   if (held.length === 0) return "";
   const list = held.map((project) => `「${project.name}」→ ${landingOf(project)}`).join("，");
-  return `收口分支：${list}。按顺序派的卡都在收口分支的 worktree 上做，集成和预览也用它；只有真并行才另开临时分支和 worktree（一条需求最多再开 2 个，见第 5 节）。临时分支验收后合回收口分支（合回前仍按第 13 节请用户点头，有冲突停下报告），合回后马上撤它的 worktree，本地分支收尾时再删；本线收尾时这些项目只剩收口分支。任务卡的预期分支可以是临时分支，但交付终点是收口分支。`;
+  return `收口分支：${list}。按顺序派的卡都在收口分支的 worktree 上做，集成和预览也用它；只有真并行才另开临时分支和 worktree（一条需求最多再开 2 个，见第 5 节）。临时分支不用自己建：任务卡 cwd 写仓库下 .worktrees/<名字>、预期分支写新分支名，派卡时插件从收口分支开好。临时分支验收通过就 squash 合回收口分支，不用等用户点头（有冲突停下报告）；合回、回归测试通过后立刻调用 close_branch，插件撤 worktree、删本地分支，不攒到收尾；本线收尾时这些项目只剩收口分支。任务卡的预期分支可以是临时分支，但交付终点是收口分支。`;
 }
 
 /** Lanes from before landing branches were recorded fall back to the branch picked on the page. */
@@ -556,7 +592,15 @@ async function launchLane(
   paseo: PaseoApi,
   registry: Registry,
   dispatcher: DispatcherDef,
-  spec: { id: string; workspaceId: string | null; projects: LaneProject[]; summary: string | null; ledgerPath: string; acceptance?: string | null },
+  spec: {
+    id: string;
+    workspaceId: string | null;
+    projects: LaneProject[];
+    summary: string | null;
+    ledgerPath: string;
+    acceptance?: string | null;
+    kind?: WorkKind;
+  },
   prompt: string,
   reason: string,
   images: PromptImage[] = [],
@@ -591,6 +635,7 @@ async function launchLane(
         startedAt: new Date().toISOString(),
         rulesHash: null,
         pendingHandoff: null,
+        ...(spec.kind ? { kind: spec.kind } : {}),
       };
       entry.lanes.push(lane);
     }
@@ -618,7 +663,7 @@ async function launchLane(
   }
 }
 
-function newLaneSpec(state: State, dispatcherId: string, projects: LaneProject[], task?: string) {
+function newLaneSpec(state: State, dispatcherId: string, projects: LaneProject[], task?: string, kind?: WorkKind) {
   const id = newLaneId(state);
   return {
     id,
@@ -626,6 +671,7 @@ function newLaneSpec(state: State, dispatcherId: string, projects: LaneProject[]
     projects,
     summary: summarize(task),
     ledgerPath: layout.laneLedgerPath(dispatcherId, id),
+    ...(kind && kind !== "feature" ? { kind } : {}),
   };
 }
 
@@ -689,10 +735,13 @@ async function laneView(
   const { stage: declared, ...ledger } = ledgerInfo(lane.ledgerPath);
   const running = workerCounts ? [...parents].flatMap((parent) => workerCounts.get(parent) ?? []) : [];
   const events = recentLaneEvents(eventsDir(), lane.id, 8);
+  const agent = await agentSnapshot(paseo, lane.agentId);
   return {
     id: lane.id,
     agentId: lane.agentId,
-    agent: await agentSnapshot(paseo, lane.agentId),
+    agent,
+    lastReply: await dispatcherLastReply(paseo, agent),
+    kind: lane.kind ?? "feature",
     projects: lane.projects.map((project) => ({ ...project, name: nameOf(project.key, project.name) })),
     summary: lane.summary,
     startedAt: lane.startedAt,
@@ -940,7 +989,8 @@ function targetViews(registry: Registry, state: State, paths: string[]): TargetV
       configured: target.projectDoc !== null,
       isGit: isGitRoot(target.path),
       exists: existsSync(target.path),
-      holders: holdersOf(state, laneProject(target).key).map(({ dispatcherId, lane }) => ({
+      // Query lanes only read, so they neither fill the project's slots nor need the user's confirmation.
+      holders: holdersOf(state, laneProject(target).key).filter(({ lane }) => lane.kind !== "query").map(({ dispatcherId, lane }) => ({
         dispatcherId,
         laneId: lane.id,
         agentId: lane.agentId,
@@ -1018,12 +1068,14 @@ async function openNewLane(
     images: PromptImage[];
     savedImages?: string[];
     reason: string;
+    kind?: WorkKind;
   },
 ) {
-  const spec = { ...newLaneSpec(state, dispatcher.id, plan.held, plan.task), acceptance: plan.acceptance?.trim() || null };
+  const spec = { ...newLaneSpec(state, dispatcher.id, plan.held, plan.task, plan.kind), acceptance: plan.acceptance?.trim() || null };
   const files = plan.savedImages ?? saveImages(layout, dispatcher.id, spec.id, plan.images);
   const prompt = [
     laneIntro(spec, dispatcher.id),
+    kindNote(plan.kind),
     assignmentPrompt({
       registry,
       targets: plan.targets,
@@ -1053,6 +1105,7 @@ export function assign(
     newLane?: boolean;
     confirmIndependent?: boolean;
     images?: PromptImage[];
+    kind?: WorkKind;
   },
 ) {
   const images = input.images ?? [];
@@ -1072,6 +1125,7 @@ export function assign(
       laneId: input.laneId,
       newLane: input.newLane,
       confirmIndependent: input.confirmIndependent,
+      kind: input.kind,
     });
 
     let result: { agentId: string; workspaceId: string | null; laneId: string; delivery: "sent" | "started" };
@@ -1116,7 +1170,7 @@ export function assign(
         .filter(Boolean)
         .join("\n");
       const attached = imagesNote(saveImages(layout, dispatcher.id, lane.id, images));
-      const prompt = [body, extra, notice, attached].filter(Boolean).join("\n\n");
+      const prompt = [kindNote(input.kind), body, extra, notice, attached].filter(Boolean).join("\n\n");
       if (status === "idle" || status === "closed") {
         saveState(layout, state);
         writeBoards(registry, state);
@@ -1151,6 +1205,7 @@ export function assign(
         shared: route.shared,
         images,
         reason: "指派项目",
+        kind: input.kind,
       });
       result = { ...launched, delivery: "started" };
     }
@@ -1720,7 +1775,7 @@ async function retireFinishedWorkers(): Promise<void> {
   retiring = true;
   try {
     const laneAgents = new Set(allLanes(loadState(layout)).map(({ lane }) => lane.agentId));
-    const result = await paseo.agents.list({ filter: { statuses: ["idle", "closed"], includeBackground: true }, page: { limit: 200 } });
+    const result = await paseo.agents.list({ filter: { statuses: ["idle", "closed", "error"], includeBackground: true }, page: { limit: 200 } });
     const workers = result.entries
       .map((entry) => entry.agent)
       .filter((agent) => agent.labels[PARENT_LABEL] && (agent.labels[LABEL_DISPATCHER] || laneAgents.has(agent.labels[PARENT_LABEL])));
@@ -1746,9 +1801,32 @@ async function retireFinishedWorkers(): Promise<void> {
       }
     });
     const archived = done.filter(Boolean).length;
-    if (archived > 0) logWatch(`做完 5 分钟的执行会话已归档 ${archived} 个，腾出位置`);
+    if (archived > 0) logWatch(`做完 5 分钟（报错的 30 分钟）的执行会话已归档 ${archived} 个，腾出位置`);
+    // The workspace goes with its last session when it is a plain checkout: archiving it deletes nothing, and left
+    // behind it only adds a sidebar row and one more provider refresh. A worktree's stays for rework; close_branch ends it.
+    const byId = new Map(workers.map((agent) => [agent.id, agent.workspaceId]));
+    const retired = ids.filter((_, index) => done[index]);
+    const workspaceIds = new Set(retired.map((id) => byId.get(id)).filter((id): id is string => !!id));
+    if (workspaceIds.size > 0) await archivePlainWorkspaces(paseo, workspaceIds);
   } finally {
     retiring = false;
+  }
+}
+
+/** Archives the given workspaces that hold nothing live and would not delete a directory. */
+async function archivePlainWorkspaces(paseo: PaseoApi, workspaceIds: ReadonlySet<string>): Promise<void> {
+  try {
+    const items = await assessWorkspaces(paseo, workspaceIds);
+    const plain = items.filter((item) => !item.removesDirectory && item.blockers.length === 0).map((item) => item.id);
+    let count = 0;
+    for (const id of plain) {
+      const result = await paseo.workspaces.archive(id).catch((error: Error) => ({ error: error.message }));
+      if (result.error) logWatch(`归档空工作区失败 ${id}：${result.error}`);
+      else count += 1;
+    }
+    if (count > 0) logWatch(`随会话归档了 ${count} 个空工作区`);
+  } catch (error) {
+    logWatch(`归档空工作区出错：${(error as Error).message}`);
   }
 }
 
@@ -1915,6 +1993,93 @@ async function allChildren(paseo: PaseoApi, parents: ReadonlySet<string>, laneKe
   const archived = found.filter((agent) => agent.archivedAt).length;
   logWatch(`查子会话：含已归档共 ${total} 个，属于这 ${parents.size} 个调度员的 ${found.length} 个，其中已归档 ${archived} 个`);
   return found;
+}
+
+const epochOrNull = (value: string | null | undefined) => {
+  const at = Date.parse(value ?? "");
+  return Number.isNaN(at) ? null : at;
+};
+
+/** Every session, archived ones included, reduced to what workspace reuse and the idle sweep read. */
+async function agentRows(paseo: PaseoApi): Promise<AgentRow[]> {
+  const rows: AgentRow[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await paseo.agents.list({
+      filter: { statuses: [...EVERY_LIVE_STATUS], includeArchived: true, includeBackground: true, includeInternal: true },
+      page: { limit: 200, ...(cursor ? { cursor } : {}) },
+    });
+    for (const { agent } of result.entries) {
+      const updated = epochOrNull(agent.updatedAt);
+      const archived = epochOrNull(agent.archivedAt);
+      rows.push({
+        id: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        title: agent.title ?? null,
+        status: agent.status,
+        archived: Boolean(agent.archivedAt),
+        labels: agent.labels ?? {},
+        lastAt: updated === null && archived === null ? null : Math.max(updated ?? 0, archived ?? 0),
+      });
+    }
+    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+  } while (cursor);
+  return rows;
+}
+
+/** Unarchived workspaces, with their directories canonical so they compare with a card's cwd. */
+async function workspaceRows(paseo: PaseoApi): Promise<WorkspaceRow[]> {
+  const rows: WorkspaceRow[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await paseo.workspaces.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+    for (const workspace of result.entries) {
+      if (!workspace.workspaceDirectory) continue;
+      rows.push({ id: workspace.id, directory: canonical(workspace.workspaceDirectory), archiving: Boolean(workspace.archivingAt) });
+    }
+    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+  } while (cursor);
+  return rows;
+}
+
+const LATE_AGENT_WAIT_MS = 60_000;
+const LATE_AGENT_POLL_MS = 5_000;
+
+/** A session for this card that appeared after `before` was taken, polled for up to a minute; null if none did. */
+async function lateAgent(
+  paseo: PaseoApi,
+  before: ReadonlySet<string>,
+  workspaceId: string,
+  title: string,
+  laneId: string,
+): Promise<string | null> {
+  const deadline = Date.now() + LATE_AGENT_WAIT_MS;
+  for (;;) {
+    const rows = await agentRows(paseo).catch(() => [] as AgentRow[]);
+    const hit = rows.find(
+      (agent) =>
+        !before.has(agent.id) &&
+        !agent.archived &&
+        agent.workspaceId === workspaceId &&
+        agent.labels["dispatch-center/lane"] === laneId &&
+        (agent.title ?? "").trim() === title.trim(),
+    );
+    if (hit) return hit.id;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, LATE_AGENT_POLL_MS));
+  }
+}
+
+/** What the dispatcher reads when a session could not be started, with what to do instead of retrying blindly. */
+function launchFailure(message: string, provider: string): string {
+  const timedOut = /timeout|timed out|超时/i.test(message);
+  const lines = [`拉起执行会话失败，没有派出：${message}`];
+  if (timedOut)
+    lines.push(
+      `插件等了 1 分钟也没看到会话建成，工作区已撤回。超时多半是 ${provider} 启动排队（provider 的启动名额满，或 Paseo 在刷新 provider），不是任务卡的问题。`,
+      "不要立刻重试，也不要手工 paseo run：两种都可能在通道恢复时一起建成，变成同一目录里的多个写者。结束本轮，过 5 分钟再派一次；仍超时就在台账「待用户拍板」写「派单通道故障」交用户。",
+    );
+  return lines.join("\n");
 }
 
 const GIT_CHECKS_AT_ONCE = 6;
@@ -2275,7 +2440,6 @@ export async function laneLanding(paseo: PaseoApi, input: { dispatcherId: string
   };
 }
 
-const SHARED_BRANCH = /^(dev|develop|main|master|test|staging|release([/-].*)?)$/;
 
 /** Where a project's finished work is merged, deployed from and pushed: the registry's choice, else a local dev. */
 async function integrationOf(registry: Registry, project: LaneProject): Promise<string | null> {
@@ -2340,7 +2504,7 @@ export function landLane(paseo: PaseoApi, input: { dispatcherId: string; laneId:
           }。不推送：推送由用户在页面点「推送」，你不用推。`
         : "收口：用户在调度员页面点了「同意合回」，同意下面这些本地合并。不推送：推送由用户在页面点「推送」，你不用推。",
       ...steps,
-      "按顺序做：① 每个分支先确认已验收，没验收的先验收或上报，不合；② 先把目标分支的新提交合进来，有冲突停下报告，禁止 -X theirs；③ 每合完一步，在目标分支上跑一次该项目的回归测试，写进台账；④ 撤掉这条线临时分支的 worktree，再删本地临时分支（远程分支要删先列给用户）；收口分支本身先留着，部署验证后再按第 13 节清理。",
+      "按顺序做：① 每个分支先确认已验收，没验收的先验收或上报，不合；② 先把目标分支的新提交合进来，有冲突停下报告，禁止 -X theirs；③ 每合完一步，在目标分支上跑一次该项目的回归测试，写进台账；④ 每个临时分支调用一次 close_branch，插件撤 worktree、删本地分支（远程分支要删先列给用户）；收口分支本身先留着，部署验证后再按第 13 节清理。",
       item
         ? `做完说一句「${item.id} 已收口」，列出最终分支的 SHA 和测试结果；把台账「需求清单」里 ${item.id} 改成【待部署】，不需要部署就写【待推送】。`
         : "做完说一句「已收口」，列出最终分支的 SHA 和测试结果；把台账「- 阶段：」改成「待部署」，不需要部署就写「待推送」。",
@@ -2704,6 +2868,7 @@ export async function enqueue(
     acceptance?: string;
     branches?: Record<string, { name: string; base?: string }>;
     images?: PromptImage[];
+    kind?: WorkKind;
   },
 ) {
   const images = input.images ?? [];
@@ -2729,6 +2894,7 @@ export async function enqueue(
         queuedAt: new Date().toISOString(),
         problem: null,
         paused: false,
+        ...(input.kind && input.kind !== "feature" ? { kind: input.kind } : {}),
       },
     ];
     saveState(layout, state);
@@ -2789,7 +2955,15 @@ export function tickQueue(paseo: PaseoApi | null): Promise<void> {
           outcome.set(item.id, { problem: null });
           continue;
         }
-        route = planRoute({ state, dispatcherId: dispatcher.id, projects: plan.held, limits, newLane: true, confirmIndependent: true });
+        route = planRoute({
+          state,
+          dispatcherId: dispatcher.id,
+          projects: plan.held,
+          limits,
+          newLane: true,
+          confirmIndependent: true,
+          kind: item.kind,
+        });
         images = readQueuedImages(item);
       } catch (error) {
         outcome.set(item.id, { problem: (error as Error).message });
@@ -2804,6 +2978,7 @@ export function tickQueue(paseo: PaseoApi | null): Promise<void> {
           images,
           savedImages: item.images.map((image) => image.file),
           reason: "排队后开始",
+          kind: item.kind,
         });
         started.push(item.id);
         laneEvent(launched.laneId, "queued_start", { detail: `排队 ${waited(item.queuedAt)}` });
@@ -3294,6 +3469,135 @@ function recordReview(callerAgentId: string, card: WorkCard, roleId: string, age
   return `插件认出这张卡是第 9 节的敏感改动（${found}）。这条需求验收时要派 review 角色只读审查一次，问题清单交用户；审查结束前页面不放行合回，所以审查结束前不要写「待合回」。`;
 }
 
+/**
+ * A lane that started from a pasted link has no readable name. The first requirement the dispatcher wrote in the ledger
+ * names it instead, on the lane and in the sidebar. Runs when a card goes out, so it costs nothing in between.
+ */
+async function adoptLedgerName(paseo: PaseoApi, dispatcherId: string, laneId: string, ledger: string): Promise<void> {
+  try {
+    const state = loadState(layout);
+    const lane = laneOf(stateOf(state, dispatcherId), laneId);
+    if (!lane || readableSummary(lane.summary)) return;
+    const first = parseRequirements(ledger).find((item) => !item.synthetic) ?? parseRequirements(ledger)[0];
+    const name = requirementTitle(first?.text);
+    if (!name) return;
+    lane.summary = name;
+    saveState(layout, state);
+    await retitleLane(paseo, lane);
+    logWatch(`会话线 ${laneId} 改名：${name}`);
+  } catch (error) {
+    logWatch(`会话线改名失败 ${laneId}：${(error as Error).message}`);
+  }
+}
+
+/** The lane project whose repository holds `directory` (which may not exist yet), deepest path first. */
+function projectHolding(lane: Lane, directory: string): LaneProject | null {
+  const target = path.resolve(directory);
+  const holding = lane.projects
+    .filter((project) => project.path && existsSync(project.path))
+    .filter((project) => {
+      const relative = path.relative(canonical(project.path), target);
+      return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    })
+    .sort((a, b) => b.path.length - a.path.length);
+  return holding[0] ?? null;
+}
+
+/**
+ * 及时开分支: a card whose cwd does not exist yet gets it as a worktree of its 预期分支, cut from the 收口分支 when the
+ * branch is new. Returns a line for the dispatch result, or null when the cwd was already there.
+ */
+async function openCardBranch(card: WorkCard, lane: Lane): Promise<string | null> {
+  const cwd = path.resolve(expandHome(card.cwd));
+  if (!path.isAbsolute(expandHome(card.cwd)) || existsSync(cwd)) return null;
+  const project = projectHolding(lane, cwd);
+  const repo = project ? canonical(project.path) : null;
+  const landing = project ? (landingOf(project) ?? null) : null;
+  const branchExists = repo ? await hasLocalBranch(repo, card.branch) : false;
+  const branchWorktree = repo && branchExists ? ((await worktreesByBranch(repo)).get(card.branch) ?? null) : null;
+  const plan = planOpen({ cwdExists: false, branch: card.branch, repo, landing, branchExists, branchWorktree });
+  if (plan.action === "refuse") throw new Error(`任务卡不合格，没有派出：${plan.reason}`);
+  if (plan.action === "none" || !repo) return null;
+  await addWorktree(repo, cwd, card.branch, plan.base);
+  logWatch(`派单前开好 worktree ${cwd}（${card.branch}${plan.base ? `，从 ${plan.base} 新开` : ""}）`);
+  return plan.base
+    ? `插件已从收口分支 ${plan.base} 开了新分支 ${card.branch}，worktree 在 ${cwd}。合回后调用 close_branch 收尾。`
+    : `插件已把现有分支 ${card.branch} 签出到 ${cwd}。合回后调用 close_branch 收尾。`;
+}
+
+/**
+ * 及时删除: right after a branch is merged back into the 收口分支, its workspaces, worktree and local branch go. Checked
+ * first: the work is on the 收口分支 (squash merges count), it is not a shared or landing branch, and nothing is still
+ * running in it. Remote branches are never touched.
+ */
+async function closeLaneBranch(paseo: PaseoApi, registry: Registry, lane: Lane, branch: string, projectName?: string) {
+  const candidates = lane.projects.filter(
+    (project) => project.path && existsSync(project.path) && (!projectName || project.name === projectName || project.key === projectName),
+  );
+  let project: LaneProject | null = null;
+  for (const item of candidates) {
+    if (await hasLocalBranch(canonical(item.path), branch)) {
+      project = item;
+      break;
+    }
+  }
+  if (!project) throw new Error(`没有收尾：本线项目里没有本地分支 ${branch}`);
+  const repo = canonical(project.path);
+  const landing = landingOf(project) ?? null;
+  const integration = await integrationOf(registry, project);
+  const landed = landing ? await branchLandsOn(repo, branch, landing) : null;
+  const worktree = (await worktreesByBranch(repo)).get(branch) ?? null;
+  const live = worktree ? (await liveAgents(paseo)).filter((agent) => agent.cwd && isInside(worktree, canonical(agent.cwd))).length : 0;
+  const refusal = closeRefusal({ branch, landing, integration, landed, liveSessions: live });
+  if (refusal) throw new Error(`没有收尾：${refusal}`);
+
+  const steps: string[] = [];
+  if (worktree) {
+    const ids = new Set((await workspaceRows(paseo)).filter((row) => row.directory === worktree).map((row) => row.id));
+    if (ids.size > 0) {
+      const counts = newCascadeCounts();
+      await archiveSafeWorkspaces(paseo, ids, counts);
+      if (counts.workspacesKept.length > 0 || counts.failed > 0)
+        throw new Error(`没有收尾：工作区没能归档：${counts.workspacesKept.map((item) => item.reason).join("；") || "归档失败，见插件日志"}`);
+      steps.push(`归档工作区 ${counts.workspacesArchived} 个`);
+    }
+    // Paseo removes only the worktrees it created; one made with git stays until it is removed here.
+    if (existsSync(worktree)) {
+      const facts = await checkoutFacts(worktree);
+      if (!facts) throw new Error(`没有收尾：读不到 ${worktree} 的 Git 状态`);
+      if (facts.uncommitted > 0) throw new Error(`没有收尾：${worktree} 有 ${facts.uncommitted} 个文件未提交`);
+      if (facts.ignored === null) throw new Error(`没有收尾：没查完 ${worktree} 里被忽略的文件，没法确认 .env 要不要备份`);
+      const envs = envFilesOf(facts.ignored);
+      if (envs.length > 0) {
+        const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+        const label = path.join(safeSegment(project.name), safeSegment(branch), stamp);
+        const saved = backupEnvFiles(worktree, envs, path.join(path.dirname(layout.home), "backups", "worktree-env"), label);
+        if (saved) steps.push(`备份 ${saved.files.join("、")} 到 ${saved.directory}`);
+      }
+      await removeWorktree(repo, worktree);
+    }
+    steps.push(`撤掉 worktree ${worktree}`);
+  }
+  await deleteLocalBranch(repo, branch);
+  steps.push(`删掉本地分支 ${branch}`);
+  logWatch(`收尾分支 ${branch}（${project.name}）：${steps.join("；")}`);
+  return { branch, project: project.name, landing, steps };
+}
+
+export function closeBranch(paseo: PaseoApi, input: { branch: string; project?: string }, callerAgentId: string) {
+  return exclusive(async () => {
+    const registry = requireRegistry();
+    const found = laneByAgent(loadState(layout), callerAgentId);
+    if (!found) throw new Error("当前会话不是在岗的调度员会话线，不能收尾分支");
+    const result = await closeLaneBranch(paseo, registry, found.lane, input.branch.trim(), input.project?.trim() || undefined);
+    laneEvent(found.lane.id, "branch_closed", { detail: `${result.branch} → ${result.landing}` });
+    return {
+      ...result,
+      text: `已收尾 ${result.branch}（改动已在 ${result.landing}）：${result.steps.join("；")}。远程分支没动。`,
+    };
+  });
+}
+
 export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: string) {
   return exclusive(async () => {
     const registry = requireRegistry();
@@ -3302,6 +3606,11 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
     const roles = rolesOf(registry);
     const role = roles.find((item) => item.id === card.role);
     if (!role) throw new Error(`没有角色「${card.role}」。可选：${roles.map((item) => item.id).join("、")}`);
+    const kindProblem = kindRefusal(found.lane.kind, role.id, card.readOnly);
+    if (kindProblem) throw new Error(`没有派出：${kindProblem}`);
+    // Before the card check, which would reject the cwd this is about to create.
+    // A read-only card (查询、调研) never opens a branch; it runs where the code already is.
+    const openedNote = card.readOnly ? null : await openCardBranch(card, found.lane);
     const problems = checkCard(card, layout.home);
     if (problems.length > 0) throw new Error(`任务卡不合格，没有派出：${problems.join("；")}`);
 
@@ -3342,18 +3651,28 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
       if (!actual || !actual.toLowerCase().startsWith(card.head.toLowerCase()))
         throw new Error(`任务卡不合格，没有派出：预期 HEAD ${card.head}，${card.cwd} 实际是 ${actual?.slice(0, 12) ?? "不是 Git 目录"}`);
     }
-    const requirement = await cardRequirement(paseo, card, found.lane, role.id, callerAgentId);
-    const claimed = await scopeGate(card, role.name, found, loadState(layout), directory);
+    // A read-only card belongs to no requirement's build, claims no files and opens no worktree.
+    const requirement = card.readOnly ? (card.req ?? null) : await cardRequirement(paseo, card, found.lane, role.id, callerAgentId);
+    const claimed = card.readOnly ? [] : await scopeGate(card, role.name, found, loadState(layout), directory);
     if (claimed.length > 0 && !card.overlapOk) await laneGate(paseo, found.lane.id, claimed);
     // Read before the ledger gets this card's row, which would make the new worktree look like an old one.
-    const worktreeWarning = await laneWorktreeNote(found.lane, directory);
+    const worktreeWarning = card.readOnly ? null : await laneWorktreeNote(found.lane, directory);
     // The dispatcher's own config describes the dispatcher (only triage, never test), not the worker borrowing it.
     const dispatcherProfiles = new Set(
       [registry.defaultProfileId, ...registry.dispatchers.map((item) => item.profileId)].filter(Boolean) as string[],
     );
     const profileNotes = chosen.profileId && dispatcherProfiles.has(chosen.profileId) ? undefined : chosen.notes;
     const workPrompt = renderWorkPrompt(card, role, registry.workerMust ?? [], profileNotes);
-    const workspace = await paseo.workspaces.create({ source, title: card.title });
+    const agentsBefore = await agentRows(paseo);
+    const duplicate = runningDuplicate(agentsBefore, card.title, found.lane.id);
+    if (duplicate)
+      throw new Error(
+        `同名卡「${card.title}」已有会话 ${duplicate.id.slice(0, 8)} 在跑（${duplicate.status}），没有重复派出。上一次派单报超时也可能其实已经建成；等它的状态通知，不要重派或手工 paseo run。`,
+      );
+    // One workspace per lane and directory: a card on a directory the lane already used joins that workspace.
+    const reuseId = reusableWorkspace(await workspaceRows(paseo), agentsBefore, directory, found.lane.id);
+    const workspace = reuseId ? paseo.workspaces.ref(reuseId) : await paseo.workspaces.create({ source, title: card.title });
+    if (reuseId) await workspace.setTitle(card.title).catch(() => undefined);
     let agentId: string;
     try {
       const agent = await workspace.agents.create({
@@ -3376,8 +3695,16 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
       });
       agentId = agent.id;
     } catch (error) {
-      await paseo.workspaces.archive(workspace.id).catch(() => undefined);
-      throw new Error(`拉起执行会话失败，没有派出：${(error as Error).message}`);
+      // A timed-out create may still finish in the daemon (when a stalled launch queue clears, every timed-out request
+      // completes at once and one card runs several times). Look for it before calling the dispatch failed, and adopt it.
+      const late = await lateAgent(paseo, new Set(agentsBefore.map((item) => item.id)), workspace.id, card.title, found.lane.id);
+      if (late) {
+        agentId = late;
+        logWatch(`派单报错但会话其实建成了，已接管 ${late}：${(error as Error).message}`);
+      } else {
+        if (!reuseId) await paseo.workspaces.archive(workspace.id).catch(() => undefined);
+        throw new Error(launchFailure((error as Error).message, chosen.provider));
+      }
     }
     if (claimed.length > 0) cardFiles.set(agentId, { title: card.title, files: claimed });
     const dispatched = {
@@ -3390,7 +3717,7 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
     };
     void runWatch(async (state, io) => recordDispatched(state, dispatched, io));
     laneEvent(found.lane.id, "dispatched", { workerId: agentId, title: card.title });
-    const reviewNote = recordReview(callerAgentId, card, role.id, agentId, role.writesCode);
+    const reviewNote = card.readOnly ? null : recordReview(callerAgentId, card, role.id, agentId, role.writesCode);
     // The dispatcher used to write this row itself, and lost it whenever its turn was cut off mid-dispatch.
     let ledgerNote = "把这个会话写进本线台账。";
     try {
@@ -3409,14 +3736,16 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
         }) ?? before;
       if (claimed.length > 0) text = withScopePaths(text, claimed, card.title);
       const current = parseStage(text);
-      const movedTo = stageAfterDispatch(current, role.id);
+      // A query moves nothing: asking how something works is not building it.
+      const movedTo = card.readOnly ? null : stageAfterDispatch(current, role.id);
       const reopened = movedTo && current && !(["计划", "开发", "验收"] as string[]).includes(current.step) ? current.word : null;
       if (movedTo) text = withStage(text, movedTo, reopened ? `之前是${reopened}，又派了开发卡` : undefined);
       // The card's own requirement moves along its line the same way.
       const row = requirement ? parseRequirements(text).find((item) => item.id === requirement && !item.synthetic) : undefined;
-      const rowMoved = row ? stageAfterDispatch(requirementStage(row), role.id) : null;
+      const rowMoved = row && !card.readOnly ? stageAfterDispatch(requirementStage(row), role.id) : null;
       if (row && rowMoved) text = withRequirementWord(text, row.id, rowMoved) ?? text;
       if (text !== before) writeAtomic(ledgerPath, text);
+      await adoptLedgerName(paseo, found.dispatcherId, found.lane.id, text);
       ledgerNote = `插件已把它写进本线台账「在跑执行会话」${
         claimed.length > 0 ? "，点名文件也记进了「改动范围」" : ""
       }${movedTo ? `，阶段改成了「${movedTo}」` : ""}，你不用再写；核验后更新阶段和下一步。${
@@ -3435,6 +3764,7 @@ export function dispatchWork(paseo: PaseoApi, card: WorkCard, callerAgentId: str
       skipped,
       text: [
         `已派出 ${agentId}，角色「${role.name}」，配置 ${chosen.label}。`,
+        openedNote,
         passedOver ? `跳过的备选：${passedOver}。` : null,
         lowQuota ? `注意：${lowQuota}。` : null,
         ledgerNote,

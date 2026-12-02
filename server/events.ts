@@ -30,7 +30,9 @@ export type LaneEventKind =
   /** The user asked the dispatcher for that review, from the page. */
   | "review_requested"
   /** The user decided the requirement needs no review, from the page. */
-  | "review_waived";
+  | "review_waived"
+  /** A merged-back branch was closed: its workspaces, worktree and local branch removed. `detail`: branch → landing. */
+  | "branch_closed";
 
 export interface LaneEvent {
   at: string;

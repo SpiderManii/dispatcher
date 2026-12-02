@@ -17,6 +17,8 @@ import { z } from "zod";
 import type { ResolvedBranch } from "./workspace-project";
 import { REQUIREMENTS_HEADING, acceptanceLine, parseAcceptance, parseByRecommendation, parseNext, parseRequirements, parseStage } from "./lane-stage";
 import { SENSITIVE_KINDS } from "./sensitive";
+import { readableSummary } from "../shared/lane-text";
+import { WORK_KINDS, kindStartStage, type WorkKind } from "../shared/work-kind";
 import { resolveHome } from "./layout-migrate";
 
 export const LABEL_ROLE = "dispatch-center/role";
@@ -205,6 +207,8 @@ const laneSchema = z.object({
   rulesHash: z.string().nullable(),
   pendingHandoff: handoffSchema.nullable(),
   review: laneReviewSchema.optional(),
+  /** What the user picked on the page: 新需求, 修 bug or 查询. Absent on older lanes, which are 新需求. */
+  kind: z.enum(WORK_KINDS).optional(),
 });
 export type Lane = z.infer<typeof laneSchema>;
 const dispatcherStateSchema = z.object({
@@ -230,6 +234,7 @@ const queuedSchema = z.object({
   images: z.array(z.object({ file: z.string(), name: z.string().optional(), mimeType: z.string() })).default([]),
   acceptance: z.string().nullable().default(null),
   queuedAt: z.string(),
+  kind: z.enum(WORK_KINDS).optional(),
   /** Why the last try could not start it, other than waiting for a slot. Null while it simply waits. */
   problem: z.string().nullable().default(null),
   /**
@@ -555,11 +560,13 @@ export function renderAgentsFile(input: {
     "",
     "## 派单工具（以本节为准）",
     "",
-    "- 你的核心工作：看用户这句话属于哪个角色的强项，就派给它；跨多个强项就拆开分别派。不亲自做，也不把拿不准的活都归给测试。",
+    "- 你的核心工作：看用户这句话属于哪个角色的强项，就派给它；跨多个强项就拆开分别派。不亲自施工，也不把拿不准的活都归给测试。",
+    "- 流程按活的轻重走（第 2 节）：查询读几处文件能答的自己答，要跑代码、连库的派只读卡（`readOnly: true`），都不过拆分；明确的 bug 一张卡修完带测试提交，不过拆分、不派独立测试卡；只有新功能、跨模块的多步骤改动才先拆分。拿不准先按轻的走，执行中发现超出再升级。",
     "- 派执行会话用 `dispatch_work` 工具。你只判断活归哪个角色并写一句理由，再交齐任务卡字段；模型、模式、thinking、并行上限、建工作区由插件完成。第 3 节的具体模型以工具返回为准，分工表在调度员页面查看。",
     "- 额度由插件查（第 4 节）：用完的家自动跳过，剩余不足 30% 时结果会提醒不接长活。执行会话报 503 没容量、被限流或用量到上限时，插件会让那一家歇 30 分钟（报错写了重置时间就到重置时间），这期间派单自动换下一个备选，结果里写明跳过原因；不用自己填 `avoid`，只有用户点名避开时才填。",
-    "- 工具拒绝（到并行上限、任务卡不合格、备选都不可用）时不绕过：排队或上报。只有会话里没有这个工具时，才按第 5 节用 `paseo run`，并在回报里说明。",
+    "- 工具拒绝（到并行上限、任务卡不合格、备选都不可用、同名卡在跑）时不绕过：排队或上报。工具报超时也不算没有工具，照结果里的提示等 5 分钟再派，不手工补派。只有会话里没有这个工具时，才按第 5 节用 `paseo run`，并在回报里说明。",
     "- 派出后结束本轮，等插件的执行会话状态通知（第 6 节）；不建心跳，台账「在跑」表的行插件已写好。",
+    "- 开分支、删分支跟着活走：卡的 cwd 不存在时 `dispatch_work` 从收口分支开好分支和 worktree；临时分支验收通过就合回收口分支（不等用户点头），回归测试通过后立刻用 `close_branch` 收尾，插件核对后撤 worktree、删本地分支。合进 dev、推送、部署仍须用户点头。",
     "- 敏感改动（第 9 节：鉴权、迁移、密钥、对外接口格式）插件会从施工卡的标题、任务、范围、点名文件和提交命令里自己认，认出来会在 `dispatch_work` 结果里写明；卡面看不出来而你判断是的，填任务卡 `sensitive`。这种需求验收时派 review 角色只读审查一次，问题清单交用户，不返工、不重审；审查结束前页面不放行合回，所以审查结束前不要写「待合回」。用户在页面点了「不用审查」的，以用户为准。",
     "",
     "## 页面指派（以本节为准）",
@@ -588,7 +595,7 @@ export function renderAgentsFile(input: {
 
 export function renderLedger(
   dispatcher: DispatcherDef,
-  lane?: { id: string; projects: LaneProject[]; summary: string | null; acceptance?: string | null },
+  lane?: { id: string; projects: LaneProject[]; summary: string | null; acceptance?: string | null; kind?: WorkKind },
 ): string {
   return [
     lane
@@ -602,8 +609,12 @@ export function renderLedger(
           `- 项目：${lane.projects.map((project) => project.name).join("、") || "（未绑定）"}`,
           `- 需求：${lane.summary ?? "（见首条消息）"}`,
           ...(acceptanceLine(lane.acceptance) ? [acceptanceLine(lane.acceptance)!] : []),
-          "- 阶段：计划",
-          "- 下一步：读需求和项目说明，按第 2 节分诊",
+          `- 阶段：${kindStartStage(lane.kind)}`,
+          lane.kind === "bug"
+            ? "- 下一步：按「明确的 bug」派一张卡修完"
+            : lane.kind === "query"
+              ? "- 下一步：按「查询」作答"
+              : "- 下一步：读需求和项目说明，按第 2 节分诊",
           "",
         ]
       : []),
@@ -844,11 +855,14 @@ export function newQueueId(state: State, now: Date = new Date()): string {
  * capacity rules `planRoute` enforces for a new lane: lanes in total, then lanes per project.
  */
 export function queueWait(state: State, projects: readonly { key: string; name: string }[], limits: Limits): string | null {
-  const total = allLanes(state).length;
-  if (total >= limits.sessions) return `等名额：${total}/${limits.sessions} 个需求在并行`;
-  const full = projects.filter((project) => holdersOf(state, project.key).length >= limits.sessionsPerProject);
+  // Query lanes only read and take no slot.
+  const total = allLanes(state).filter(({ lane }) => lane.kind !== "query").length;
+  if (total >= limits.sessions) return `等名额：${total}/${limits.sessions} 个任务在并行`;
+  const full = projects.filter(
+    (project) => holdersOf(state, project.key).filter(({ lane }) => lane.kind !== "query").length >= limits.sessionsPerProject,
+  );
   if (full.length > 0)
-    return `等${full.map((project) => `「${project.name}」`).join("、")}空出来：同一项目最多 ${limits.sessionsPerProject} 个需求`;
+    return `等${full.map((project) => `「${project.name}」`).join("、")}空出来：同一项目最多 ${limits.sessionsPerProject} 个任务`;
   return null;
 }
 
@@ -933,7 +947,8 @@ export function endedLaneKeys(state: State, archived: ReadonlySet<string>): Set<
 /** The lane's sidebar row. The summary tells two lanes on the same project apart. */
 export function laneTitle(lane: { id: string; projects: LaneProject[]; summary: string | null }): string {
   const names = lane.projects.map((project) => project.name).join("+");
-  const summary = lane.summary && lane.summary.length > 16 ? `${lane.summary.slice(0, 16)}…` : lane.summary;
+  const readable = readableSummary(lane.summary);
+  const summary = readable && [...readable].length > 16 ? `${[...readable].slice(0, 16).join("")}…` : readable;
   return [names, summary].filter(Boolean).join("-") || `会话线-${lane.id}`;
 }
 
@@ -996,6 +1011,9 @@ export function holdersOf(state: State, key: string, exceptLaneId?: string): Hol
   );
 }
 
+/** planRoute narrows holdersOf to writing lanes under the same name; this keeps the full list reachable. */
+const holdersOfAll = holdersOf;
+
 export type Route =
   | { kind: "send"; laneId: string; shared: { project: LaneProject; holder: Holder }[] }
   | { kind: "new"; shared: { project: LaneProject; holder: Holder }[] };
@@ -1022,8 +1040,12 @@ export function planRoute(input: {
   laneId?: string;
   newLane?: boolean;
   confirmIndependent?: boolean;
+  kind?: WorkKind;
 }): Route {
   const entry = stateOf(input.state, input.dispatcherId);
+  // A query lane only reads: it takes no lane slot and never makes another lane on the project need confirming.
+  const writing = (holder: Holder) => holder.lane.kind !== "query";
+  const holdersOf = (state: State, key: string, exceptLaneId?: string) => holdersOfAll(state, key, exceptLaneId).filter(writing);
   const label = (holder: Holder) =>
     `会话线 ${holder.lane.id}${holder.lane.summary ? `（${holder.lane.summary.slice(0, 30)}）` : ""}`;
   /**
@@ -1074,13 +1096,20 @@ export function planRoute(input: {
   if (input.laneId) {
     const lane = laneOf(entry, input.laneId);
     if (!lane) throw new RouteError(`会话线 ${input.laneId} 已不存在`, "unknown-lane");
+    // A question about work in progress goes to that lane as it is: nothing new is taken on.
+    if (input.kind === "query") return { kind: "send", laneId: lane.id, shared: [] };
     const added = input.projects.filter((project) => !lane.projects.some((item) => item.key === project.key));
     return { kind: "send", laneId: lane.id, shared: withSameBranch(admit(added, lane.id), lane.id) };
   }
 
+  // A query with no lane picked gets its own read-only lane, outside the limits.
+  if (input.kind === "query") return { kind: "new", shared: [] };
+
   if (!input.newLane) {
     const keys = input.projects.map((project) => project.key);
-    const covering = entry.lanes.filter((lane) => keys.every((key) => lane.projects.some((p) => p.key === key)));
+    const covering = entry.lanes.filter(
+      (lane) => lane.kind !== "query" && keys.every((key) => lane.projects.some((p) => p.key === key)),
+    );
     if (covering.length === 1) {
       return { kind: "send", laneId: covering[0].id, shared: withSameBranch([], covering[0].id) };
     }
@@ -1091,7 +1120,7 @@ export function planRoute(input: {
       );
   }
 
-  const total = allLanes(input.state).length;
+  const total = allLanes(input.state).filter(writing).length;
   if (total >= input.limits.sessions)
     throw new RouteError(
       `已有 ${total} 条会话线（上限 ${input.limits.sessions}）。请发给现有会话线，或先归档一条`,
@@ -1160,7 +1189,7 @@ export function sharedNotice(shared: { project: LaneProject; holder: Holder }[])
       }，台账 ${holder.lane.ledgerPath}`;
       const branch = project.branch;
       if (!branch || branchHeld(holder, project.key) !== branch) return line;
-      return `${line}\n  两条线都在分支 ${branch} 上：本线不直接改 ${branch}。从 ${branch} 当前提交拉临时分支 \`${branch}-<本线 ID>\`，按第 5 节单独建 worktree 施工，任务卡的预期分支写临时分支；验收后先把 ${branch} 的新提交合进临时分支，再按第 13 节 squash 合回 ${branch}（须用户点头，两条线不同时合入，有冲突停下报告），合回后清理临时分支和 worktree。`;
+      return `${line}\n  两条线都在分支 ${branch} 上：本线不直接改 ${branch}。从 ${branch} 当前提交拉临时分支 \`${branch}-<本线 ID>\`，任务卡 cwd 写新 worktree 路径、预期分支写临时分支，派卡时插件自动开好；验收后先把 ${branch} 的新提交合进临时分支，再按第 13 节 squash 合回 ${branch}（须用户点头，两条线不同时合入，有冲突停下报告），合回后调用 close_branch 收尾临时分支。`;
     }),
     "开工第一步：先派 split（拆分）做只读预检，读本线需求和对方台账的「改动范围」，列出本线要改的文件（相对仓库根的路径），判断有无交叉；方向未定就派 architect。",
     "没有交叉：把文件写进本线「改动范围」，再派施工。不改同一批文件，不用同一 worktree，不同时合入同一目标分支。",
@@ -1277,10 +1306,10 @@ export function suggestLead(registry: Registry, targets: TargetProject[]): strin
 }
 
 function branchPart(branch: ResolvedBranch): string {
-  if (branch.base) return `新建分支 ${branch.name}（基于 ${branch.base}，按第 5 节建 worktree）`;
+  if (branch.base) return `新建分支 ${branch.name}（基于 ${branch.base}；任务卡 cwd 写新 worktree 路径，派卡时插件自动开）`;
   return branch.worktree
     ? `分支 ${branch.name}（worktree ${branch.worktree}）`
-    : `分支 ${branch.name}（还没有 worktree，按第 5 节建）`;
+    : `分支 ${branch.name}（还没有 worktree；任务卡 cwd 写新 worktree 路径，派卡时插件自动签出）`;
 }
 
 export function targetBlock(

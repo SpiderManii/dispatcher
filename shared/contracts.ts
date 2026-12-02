@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { REVIEW_STATES, SENSITIVE_KINDS } from "./review";
 import { STAGE_WORDS, STEPS } from "./stages";
+import { WORK_KINDS } from "./work-kind";
 
 export { STAGE_WORDS, STEPS, type StageWord, type Step } from "./stages";
 
@@ -97,6 +98,10 @@ export const laneView = z.object({
   id: z.string(),
   agentId: z.string(),
   agent: agentInfo.nullable(),
+  /** The dispatcher's last message, when its turn ended waiting on the user, so the page shows what it asked. */
+  lastReply: z.string().nullable().optional(),
+  /** 新需求, 修 bug or 查询, as picked on the page. */
+  kind: z.enum(WORK_KINDS).optional(),
   projects: z.array(laneProjectView),
   summary: z.string().nullable(),
   startedAt: z.string(),
@@ -420,6 +425,8 @@ export const assignRpc = defineRpc({
     newLane: z.boolean().optional(),
     /** The user confirmed this work does not touch what other lanes on the same projects are doing. */
     confirmIndependent: z.boolean().optional(),
+    /** 新需求 (default), 修 bug or 查询, as picked on the page. */
+    kind: z.enum(WORK_KINDS).optional(),
     /** Screenshots or mockups for the task, base64 without the `data:` prefix. Limits are checked on the server. */
     images: z
       .array(z.object({ name: z.string().optional(), mimeType: z.string().min(1), data: z.string().min(1) }))
@@ -669,6 +676,7 @@ export const enqueueRpc = defineRpc({
     images: z
       .array(z.object({ name: z.string().optional(), mimeType: z.string().min(1), data: z.string().min(1) }))
       .optional(),
+    kind: z.enum(WORK_KINDS).optional(),
   }),
   output: z.object({ id: z.string(), position: z.number(), started: z.boolean() }),
 });

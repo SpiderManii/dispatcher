@@ -23,6 +23,7 @@ const EVENT_LOOK: Record<string, { label: string; icon: string; tone: Tone }> = 
   review_needed: { label: "认出敏感改动", icon: "ShieldAlert", tone: "warning" },
   review_requested: { label: "你要了审查", icon: "ShieldCheck", tone: "accent" },
   review_waived: { label: "你选了不审查", icon: "ShieldOff", tone: "neutral" },
+  branch_closed: { label: "分支已收尾", icon: "GitBranch", tone: "neutral" },
 };
 
 const COLLAPSED = 3;

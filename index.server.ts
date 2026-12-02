@@ -37,6 +37,7 @@ import {
   workspacesRpc,
 } from "./shared/contracts";
 import { workCardSchema } from "./server/roles";
+import { closeBranchSchema, CLOSE_BRANCH_DESCRIPTION } from "./server/branch-lifecycle";
 import {
   answerDecisions,
   archive,
@@ -49,6 +50,7 @@ import {
   cancelHandoff,
   dismissError,
   dispatchWork,
+  closeBranch,
   handoff,
   keepWatching,
   landLane,
@@ -164,7 +166,22 @@ export default function contribute(server: PluginServerContext) {
         }
       },
     });
-    return { ...request, tools: [...request.tools, tool] };
+    const close = defineAgentTool({
+      name: "close_branch",
+      title: "收尾分支",
+      description: CLOSE_BRANCH_DESCRIPTION,
+      input: closeBranchSchema,
+      execute: async (input, { agent, paseo }) => {
+        keepWatching(paseo);
+        try {
+          const result = await closeBranch(paseo, input, agent.id);
+          return { text: result.text, structuredContent: result };
+        } catch (error) {
+          return { isError: true, text: (error as Error).message };
+        }
+      },
+    });
+    return { ...request, tools: [...request.tools, tool, close] };
   });
 
   server.addHook("agent.create.after", async ({ agent }, { paseo }) => {

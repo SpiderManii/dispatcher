@@ -109,7 +109,7 @@ export interface ResolvedBranch {
   worktree: string | null;
 }
 
-async function worktreesByBranch(directory: string): Promise<Map<string, string>> {
+export async function worktreesByBranch(directory: string): Promise<Map<string, string>> {
   const found = new Map<string, string>();
   let worktree: string | null = null;
   for (const line of (await git(directory, ["worktree", "list", "--porcelain"])).split("\n")) {
@@ -471,4 +471,47 @@ export async function resolveBranchChoice(
   if (await branchExists(directory, name)) throw new Error(`分支「${name}」已存在，请直接选择它`);
   if (!(await branchExists(directory, base))) throw new Error(`基线分支「${base}」不存在，请重新选择`);
   return { name, base, worktree: null };
+}
+
+const stderrLine = (error: unknown) =>
+  String((error as { stderr?: string }).stderr ?? "").split("\n").map((line) => line.trim()).filter(Boolean).slice(-1)[0] ||
+  (error as Error).message.split("\n")[0];
+
+/**
+ * Checks `branch` out into a new worktree at `worktree`. With `base`, the branch is created there from `base`; without
+ * it, the branch must already exist and not be checked out anywhere else (git refuses that itself).
+ */
+export async function addWorktree(repo: string, worktree: string, branch: string, base: string | null): Promise<void> {
+  if (branch.startsWith("-") || (base ?? "").startsWith("-")) throw new Error(`分支名不合法：${branch}`);
+  await git(repo, ["check-ref-format", "--branch", branch]).catch(() => {
+    throw new Error(`分支名不合法：${branch}`);
+  });
+  const args = base ? ["worktree", "add", "-b", branch, worktree, base] : ["worktree", "add", worktree, branch];
+  try {
+    await git(repo, args, 60_000);
+  } catch (error) {
+    throw new Error(`建 worktree 失败（${worktree} ← ${branch}）：${stderrLine(error)}`);
+  }
+}
+
+/** Removes a linked worktree. Never forced: anything uncommitted or untracked makes git refuse, and that is reported. */
+export async function removeWorktree(repo: string, worktree: string): Promise<void> {
+  try {
+    await git(repo, ["worktree", "remove", worktree], 60_000);
+  } catch (error) {
+    throw new Error(`撤 worktree 失败（${worktree}）：${stderrLine(error)}`);
+  }
+}
+
+/**
+ * Deletes a local branch. Forced (-D) because squash merges leave git unable to see that a branch was merged; callers
+ * must have checked with branchLandsOn first. Remote branches are never touched.
+ */
+export async function deleteLocalBranch(repo: string, branch: string): Promise<void> {
+  if (branch.startsWith("-")) throw new Error(`分支名不合法：${branch}`);
+  try {
+    await git(repo, ["branch", "-D", branch]);
+  } catch (error) {
+    throw new Error(`删本地分支 ${branch} 失败：${stderrLine(error)}`);
+  }
 }

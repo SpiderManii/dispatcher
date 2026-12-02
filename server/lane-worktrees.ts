@@ -34,6 +34,6 @@ export function worktreeNote(directory: string, linked: readonly string[], held:
   return [
     `注意：这条需求在这个仓库已经有 ${held.length} 个 worktree（${names}），这张卡又开了一个新的。`,
     "按第 5 节，按顺序做的卡轮流用收口分支那一个；只有真并行才另开，一条需求最多再开 2 个。",
-    "已经合回收口分支、上面没有在跑会话的临时 worktree，按第 13 节先撤掉。",
+    "已经合回收口分支的临时分支，调用 close_branch 收尾（撤 worktree、删本地分支）。",
   ].join("");
 }

@@ -242,6 +242,12 @@ export const workCardSchema = z.object({
     .array(z.string())
     .optional()
     .describe("本次要避开的家：codex、grok、claude。额度和刚报 503、限流、用量到上限的家插件已自动跳过；只在用户点名避开时填"),
+  readOnly: z
+    .boolean()
+    .optional()
+    .describe(
+      "只读卡：查询、调研、排查原因，不改文件、不提交、不开分支。填 true 后插件不改台账阶段、不占改动范围、不要 req，测试命令和提交命令写「无」，cwd 用已有目录",
+    ),
   sensitive: z
     .array(z.enum(SENSITIVE_KINDS))
     .optional()
@@ -259,6 +265,7 @@ export function checkCard(card: WorkCard, dispatchHome: string): string[] {
   else if (isInside(canonical(dispatchHome), canonical(cwd)))
     problems.push("cwd 不能在调度目录里，要指向目标项目的仓库或 worktree");
   if (!path.isAbsolute(expandHome(card.statusFile))) problems.push(`状态文件要写绝对路径：${card.statusFile}`);
+  if (card.readOnly && card.commitCommand.trim() !== "无") problems.push("只读卡不提交，提交命令写「无」");
   return problems;
 }
 
@@ -285,6 +292,7 @@ export function renderWorkPrompt(
     `cwd：${canonical(expandHome(card.cwd))}`,
     `预期分支：${card.branch}`,
     card.head ? `预期 HEAD：${card.head}` : null,
+    card.readOnly ? "## 只读\n本卡只读：不改任何文件、不提交、不建分支或 worktree。结论写进最终回复和状态文件，写完就停。" : null,
     `## 任务\n${card.task}`,
     `## 改与不改\n${card.scope}`,
     `## 点名文件\n${card.files}`,

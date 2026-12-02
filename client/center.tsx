@@ -323,6 +323,9 @@ function Center({ navigation }: PluginScreenProps) {
   const totals = overview
     ? {
         lanes: lanes.length,
+        // Query lanes only read: they take no slot, so the limit counts the rest.
+        slots: lanes.filter((lane) => lane.kind !== "query").length,
+        queries: lanes.filter((lane) => lane.kind === "query").length,
         running: lanes.filter((lane) => lane.agent?.status === "running").length,
         handoffs: lanes.filter((lane) => lane.pendingHandoff).length,
         workers: lanes.some((lane) => lane.runningWorkers === null)
@@ -402,9 +405,9 @@ function Center({ navigation }: PluginScreenProps) {
             items={[
               {
                 icon: "Rows3",
-                label: "并行需求",
-                value: `${totals.lanes}/${overview.limits.sessions}`,
-                tone: totals.lanes >= overview.limits.sessions ? "warning" : "neutral",
+                label: "并行任务",
+                value: `${totals.slots}/${overview.limits.sessions}`,
+                tone: totals.slots >= overview.limits.sessions ? "warning" : "neutral",
               },
               { icon: "Hand", label: "等你处理", value: totals.waiting, tone: totals.waiting > 0 ? "warning" : "neutral" },
               ...(totals.queued > 0 ? [{ icon: "Clock", label: "排队", value: totals.queued }] : []),
@@ -456,9 +459,9 @@ function Center({ navigation }: PluginScreenProps) {
           <AssignPanel data={overview} refresh={refresh} onAssigned={(result) => openAgent?.(result.agentId)} />
 
           <Section
-            title="需求"
+            title="任务"
             icon="Rows3"
-            subtitle={`${totals.lanes}/${overview.limits.sessions} 个并行${totals.waiting > 0 ? ` · ${totals.waiting} 个等你` : ""}${
+            subtitle={`${totals.slots}/${overview.limits.sessions} 个并行${totals.queries > 0 ? ` · ${totals.queries} 个查询` : ""}${totals.waiting > 0 ? ` · ${totals.waiting} 个等你` : ""}${
               totals.queued > 0 ? ` · ${totals.queued} 个排队` : ""
             }`}
             trailing={
@@ -535,7 +538,7 @@ function Center({ navigation }: PluginScreenProps) {
                   ))}
               </View>
             ) : (
-              <Text style={s.muted}>没有进行中的需求。在上面「新需求」选好项目、写需求，点「开始新需求」。</Text>
+              <Text style={s.muted}>没有进行中的任务。在上面「新任务」选好项目和类型（新需求 / 修 bug / 查询），写清楚后点开始。</Text>
             )}
             <QueueList
               items={overview.queue}

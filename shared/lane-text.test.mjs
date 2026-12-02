@@ -24,3 +24,13 @@ test("nothing to say gives null", () => {
   assert.equal(requirementTitle(null), null);
   assert.equal(requirementTitle("   "), null);
 });
+
+import { readableSummary } from "./lane-text.ts";
+
+test("a summary that is only a link reads as none; words around a link are kept", () => {
+  assert.equal(readableSummary("https://claude.ai/artifact/UDUCsk5ddTxsj29z6pKgUy#play-54d00…"), null);
+  assert.equal(readableSummary(null), null);
+  assert.equal(readableSummary("按这个说明改 https://example.com/doc"), "按这个说明改");
+  assert.equal(readableSummary("https://a.b/c\n把订单页改成说明里的样子"), "把订单页改成说明里的样子");
+  assert.equal(readableSummary("修一下登录页"), "修一下登录页");
+});

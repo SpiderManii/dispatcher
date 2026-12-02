@@ -24,14 +24,14 @@ const stateWith = (...lanes) => ({
 
 test("a requirement waits while every lane is taken, and says how many run", () => {
   const state = stateWith(lane("a", [web]), lane("b", [web]), lane("c", [gateway]));
-  assert.equal(queueWait(state, [gateway], limits), "等名额：3/3 个需求在并行");
+  assert.equal(queueWait(state, [gateway], limits), "等名额：3/3 个任务在并行");
 });
 
 test("a requirement waits for its own project only; another project's requirement may go first", () => {
   const state = stateWith(lane("a", [gateway]), lane("b", [gateway]));
-  assert.equal(queueWait(state, [gateway], limits), "等「商城」空出来：同一项目最多 2 个需求");
+  assert.equal(queueWait(state, [gateway], limits), "等「商城」空出来：同一项目最多 2 个任务");
   assert.equal(queueWait(state, [web], limits), null);
-  assert.equal(queueWait(state, [web, gateway], limits), "等「商城」空出来：同一项目最多 2 个需求");
+  assert.equal(queueWait(state, [web, gateway], limits), "等「商城」空出来：同一项目最多 2 个任务");
 });
 
 test("whenever the queue says it fits, the route for a new lane agrees", () => {
@@ -66,4 +66,12 @@ test("queue IDs do not repeat, even within the same millisecond", () => {
   assert.notEqual(first, second);
   assert.match(first, /^q[0-9a-z]{6}$/);
   assert.equal(typeof newQueueId({ version: 1, dispatchers: {} }, now), "string");
+});
+
+test("a query lane takes no slot: it neither fills the limit nor fills a project", () => {
+  const query = { ...lane("q", [gateway]), kind: "query" };
+  const state = stateWith(lane("a", [web]), lane("b", [web]), query);
+  assert.equal(queueWait(state, [gateway], limits), null);
+  const twoOnGateway = stateWith(lane("a", [gateway]), query);
+  assert.equal(queueWait(twoOnGateway, [gateway], limits), null);
 });

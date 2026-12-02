@@ -13,6 +13,14 @@ import {
   type TargetView,
 } from "../shared/contracts";
 import { BranchPicker } from "./branch-picker";
+import { KIND_LABEL, WORK_KINDS, type WorkKind } from "../shared/work-kind";
+
+const KIND_ICON: Record<WorkKind, string> = { feature: "Sparkles", bug: "Bug", query: "Search" };
+const KIND_HINT: Record<WorkKind, string> = {
+  feature: "新功能、跨模块的改动：先拆分再派活",
+  bug: "有报错或复现步骤：一张卡修完带测试，不过拆分",
+  query: "只要答案、不改东西：不开分支，不占并行名额",
+};
 import { laneLabel } from "./lane-row";
 import { FolderPicker } from "./folder-picker";
 import { Banner, Button, Chip, Glyph, basename, errorText, shortId, useKit } from "./ui";
@@ -50,6 +58,9 @@ export function AssignPanel(props: {
   const [showAcceptance, setShowAcceptance] = useState(false);
   // New work opens a new lane; carrying on in an existing one is an explicit choice.
   const [mode, setMode] = useState<Mode>({ kind: "new" });
+  // 新需求 / 修 bug / 查询: the user's call, so the dispatcher does not have to guess how heavy the work is.
+  const [workKind, setWorkKind] = useState<WorkKind>("feature");
+  const isQuery = workKind === "query";
   const [pickerOpen, setPickerOpen] = useState(false);
   const [branchChoices, setBranchChoices] = useState<Record<string, BranchChoice>>({});
   const [images, setImages] = useState<PickedImage[]>([]);
@@ -67,7 +78,8 @@ export function AssignPanel(props: {
     chosenDispatcher ?? resolved.data?.suggestedDispatcherId ?? props.data.dispatchers[0]?.id ?? null;
   const dispatcher = props.data.dispatchers.find((item) => item.id === dispatcherId) ?? null;
   const lanes = dispatcher?.lanes ?? [];
-  const totalLanes = props.data.dispatchers.reduce((sum, item) => sum + item.lanes.length, 0);
+  // Query lanes only read: they take no slot.
+  const totalLanes = props.data.dispatchers.reduce((sum, item) => sum + item.lanes.filter((l) => l.kind !== "query").length, 0);
   const { sessions: maxLanes, sessionsPerProject: maxPerProject } = props.data.limits;
 
   const registered = useMemo(
@@ -146,7 +158,7 @@ export function AssignPanel(props: {
   const chosenBranches = Object.fromEntries(
     held.flatMap((target) => (branchChoices[target.path] ? [[target.path, branchChoices[target.path]] as const] : [])),
   );
-  const unnamedBranch = held.find((target) => branchChoices[target.path]?.name.trim() === "");
+  const unnamedBranch = isQuery ? undefined : held.find((target) => branchChoices[target.path]?.name.trim() === "");
   // Another lane on the same branch is allowed: this lane then works on a temporary branch cut from it.
   const sameBranchHolders = (target: TargetView) =>
     others(target).filter((holder) => holder.branch && holder.branch === branchChoices[target.path]?.name);
@@ -159,16 +171,19 @@ export function AssignPanel(props: {
   if (!dispatcher) blocker = "没有可用的调度员";
   else if (missing.length > 0) blocker = "有文件夹不存在";
   else if (unnamedBranch) blocker = `请填写 ${unnamedBranch.name} 的新分支名`;
-  else if (effective.kind === "new" && totalLanes >= maxLanes) queueReason = `并行已满（${totalLanes}/${maxLanes}）`;
+  else if (effective.kind === "new" && !isQuery && totalLanes >= maxLanes) queueReason = `并行已满（${totalLanes}/${maxLanes}）`;
+  else if (isQuery && lane?.pendingHandoff) blocker = `会话线 ${lane.id} 正在换班`;
+  else if (isQuery && lane && laneBusy) blocker = `需求「${laneLabel(lane)}」的调度员正在执行，等本轮结束再问`;
+  else if (isQuery) blocker = null;
   else if (full.length > 0 && effective.kind === "new")
-    queueReason = `${full.map((t) => t.name).join("、")} 已有 ${maxPerProject} 个需求在做`;
+    queueReason = `${full.map((t) => t.name).join("、")} 已有 ${maxPerProject} 个任务在做`;
   else if (full.length > 0)
-    blocker = `${full.map((t) => t.name).join("、")} 已有 ${maxPerProject} 个需求在做，先归档做完的，或补充到其中一个`;
+    blocker = `${full.map((t) => t.name).join("、")} 已有 ${maxPerProject} 个任务在做，先归档做完的，或补充到其中一个`;
   else if (lane?.pendingHandoff) blocker = `会话线 ${lane.id} 正在换班`;
   else if (laneBusy) blocker = `需求「${laneLabel(lane!)}」的调度员正在执行，等本轮结束再补充`;
   const queueing = !blocker && queueReason !== null;
   const queueAhead = props.data.queue.length;
-  const needsConfirm = !blocker && toConfirm.length > 0;
+  const needsConfirm = !blocker && !isQuery && toConfirm.length > 0;
   // No tick-box any more: the new lane runs a read-only 拆分 pre-check first and the plugin refuses overlapping cards.
   const blocked = !!blocker;
 
@@ -181,7 +196,9 @@ export function AssignPanel(props: {
       : queueing
         ? `${queueReason}：先排队${queueAhead > 0 ? `，前面还有 ${queueAhead} 个` : ""}，有空位自动开始`
         : effective.kind === "new"
-          ? `开一条新会话线做这个需求（现有 ${totalLanes}/${maxLanes}）`
+          ? isQuery
+            ? "开一条只读的查询线作答，不占并行名额，不开分支"
+            : `开一条新会话线${workKind === "bug" ? "修这个 bug（直接开发，不过拆分）" : "做这个需求"}（现有 ${totalLanes}/${maxLanes}）`
           : "";
 
   const reset = () => {
@@ -252,11 +269,24 @@ export function AssignPanel(props: {
       <View style={s.spread}>
         <View style={s.row}>
           <Glyph name="Send" size={16} tone="accent" />
-          <Text style={s.h2}>新需求</Text>
+          <Text style={s.h2}>新任务</Text>
         </View>
         <Text style={s.muted}>
-          并行 {totalLanes}/{maxLanes} · 同一项目最多 {maxPerProject} 个
+          并行 {totalLanes}/{maxLanes} · 同一项目最多 {maxPerProject} 个任务
         </Text>
+      </View>
+
+      <View style={s.wrap}>
+        {WORK_KINDS.map((kind) => (
+          <Chip
+            key={kind}
+            icon={KIND_ICON[kind]}
+            label={KIND_LABEL[kind]}
+            selected={workKind === kind}
+            onPress={() => setWorkKind(kind)}
+          />
+        ))}
+        <Text style={s.muted}>{KIND_HINT[workKind]}</Text>
       </View>
 
       <View style={{ gap: 6 }}>
@@ -305,7 +335,7 @@ export function AssignPanel(props: {
                 <Text style={s.mono} numberOfLines={1} selectable>
                   {target.path}
                 </Text>
-                {held.includes(target) ? (
+                {held.includes(target) && !isQuery ? (
                   <BranchPicker
                     target={target}
                     value={branchChoices[target.path] ?? null}
@@ -364,7 +394,7 @@ export function AssignPanel(props: {
 
       {targets.length > 0 && dispatcher ? (
         <View style={{ gap: 6 }}>
-          <Text style={s.muted}>新需求，还是补充到进行中的需求</Text>
+          <Text style={s.muted}>新开一条，还是交给进行中的需求</Text>
           <View style={s.wrap}>
             {lanes.map((item) => (
               <Chip
@@ -380,7 +410,7 @@ export function AssignPanel(props: {
             ))}
             <Chip
               icon="Plus"
-              label="新需求"
+              label="新开一条"
               trailing={`${totalLanes}/${maxLanes}`}
               tone={totalLanes >= maxLanes ? "warning" : "neutral"}
               selected={effective.kind === "new"}
@@ -412,9 +442,13 @@ export function AssignPanel(props: {
       <TextInput
         accessibilityLabel="本次需求"
         placeholder={
-          targets.length > 1
-            ? "描述这次协同的需求，例如：后端新增 /api/orders 接口，前端订单页接入并联调"
-            : "描述本次需求（可留空，调度员会先回报项目现状）"
+          isQuery
+            ? "想查什么，例如：订单列表的金额是从哪个接口来的，怎么换算"
+            : workKind === "bug"
+              ? "描述 bug：报错原文或复现步骤，哪个页面或接口，期望是什么"
+              : targets.length > 1
+                ? "描述这次协同的需求，例如：后端新增 /api/orders 接口，前端订单页接入并联调"
+                : "描述本次需求（可留空，调度员会先回报项目现状）"
         }
         placeholderTextColor={theme.colors.foregroundMuted}
         multiline
@@ -515,7 +549,17 @@ export function AssignPanel(props: {
         <Button
           variant="primary"
           icon={queueing ? "ListPlus" : effective.kind === "lane" ? "Send" : "Plus"}
-          label={`${queueing ? "加入排队" : effective.kind === "lane" ? "补充到这个需求" : "开始新需求"}${targets.length > 1 ? `（${targets.length} 个项目）` : ""}`}
+          label={`${
+            queueing
+              ? "加入排队"
+              : effective.kind === "lane"
+                ? isQuery
+                  ? "问这个需求的调度员"
+                  : workKind === "bug"
+                    ? "在这个需求里修"
+                    : "补充到这个需求"
+                : `开始${KIND_LABEL[workKind]}`
+          }${targets.length > 1 ? `（${targets.length} 个项目）` : ""}`}
           disabled={targets.length === 0 || blocked || resolved.isFetching}
           loading={assign.isPending || enqueue.isPending}
           onPress={() => {
@@ -525,8 +569,9 @@ export function AssignPanel(props: {
               dispatcherId: dispatcher.id,
               task: task.trim() || undefined,
               acceptance: acceptance.trim() || undefined,
-              branches: Object.keys(chosenBranches).length > 0 ? chosenBranches : undefined,
+              branches: !isQuery && Object.keys(chosenBranches).length > 0 ? chosenBranches : undefined,
               images: images.length > 0 ? images.map(({ name, mimeType, data }) => ({ name, mimeType, data })) : undefined,
+              kind: workKind === "feature" ? undefined : workKind,
             };
             if (queueing) enqueue.mutate(common);
             else

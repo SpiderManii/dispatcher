@@ -101,3 +101,16 @@ test("the dispatcher is told exactly which branch to use", () => {
 test("with no branch chosen the block doesn't mention one", () => {
   assert.doesNotMatch(targetBlock(registry, [target], "global"), /分支/);
 });
+
+test("a query lane takes no slot, never needs confirming, and does not block writing lanes", () => {
+  const query = { ...lane("q"), kind: "query" };
+  const full = stateWith(lane("a", "x"), lane("b", "y"));
+  // Project full (2 per project) for writing lanes, yet a query still opens its own read-only lane.
+  assert.throws(() => route(full, [project()], { newLane: true, confirmIndependent: true }), /已有 2 条会话线/);
+  assert.deepEqual(route(full, [project()], { newLane: true, kind: "query" }), { kind: "new", shared: [] });
+  // A query lane on the project is not counted against a new writing lane.
+  const withQuery = stateWith(lane("a", "x"), query);
+  assert.equal(route(withQuery, [project()], { newLane: true, confirmIndependent: true }).kind, "new");
+  // Asking an existing lane takes nothing on.
+  assert.deepEqual(route(full, [project()], { laneId: "a", kind: "query" }), { kind: "send", laneId: "a", shared: [] });
+});

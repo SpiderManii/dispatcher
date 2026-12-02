@@ -3,6 +3,11 @@
 // Only the session: its workspace and branch are left alone, since a rework round may still use them.
 
 export const RETIRE_AFTER_MS = 5 * 60_000;
+/**
+ * A worker that ended in error keeps its provider process (and, where the provider caps concurrent processes, one of its slots) until
+ * it is archived. It gets longer than a finished one, so the dispatcher can still wake it after a short outage.
+ */
+export const RETIRE_ERROR_AFTER_MS = 30 * 60_000;
 
 export interface RetireCandidate {
   id: string;
@@ -21,10 +26,10 @@ export function finishedWorkers(candidates: readonly RetireCandidate[], held: Re
     .filter(
       (worker) =>
         !worker.archived &&
-        (worker.status === "idle" || worker.status === "closed") &&
+        (worker.status === "idle" || worker.status === "closed" || worker.status === "error") &&
         !held.has(worker.id) &&
         worker.updatedAt !== null &&
-        now - worker.updatedAt >= RETIRE_AFTER_MS,
+        now - worker.updatedAt >= (worker.status === "error" ? RETIRE_ERROR_AFTER_MS : RETIRE_AFTER_MS),
     )
     .map((worker) => worker.id);
 }

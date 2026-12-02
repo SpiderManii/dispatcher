@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { LaneView } from "../shared/contracts";
 import { laneNeeds, type Need } from "../shared/needs";
 import { DecidedForYou, Decisions } from "./decisions";
+import { DispatcherReply } from "./dispatcher-reply";
 import { LaneActivity } from "./lane-activity";
 import { LaneReports } from "./reports";
 import { ReviewLine } from "./review";
@@ -205,6 +206,8 @@ export function LaneRow({
           ) : null}
           <ReviewLine review={lane.review} />
         </View>
+        {lane.kind === "bug" ? <Chip icon="Bug" label="修 bug" tone="accent" /> : null}
+        {lane.kind === "query" ? <Chip icon="Search" label="查询" /> : null}
         <StatusPill status={status} />
       </View>
 
@@ -245,6 +248,10 @@ export function LaneRow({
         </View>
       ) : null}
 
+      {needs.some((need) => need.kind === "reply") ? (
+        <DispatcherReply text={lane.lastReply} agentId={lane.agentId} openAgent={actions.openAgent} />
+      ) : null}
+
       <LaneReports reports={lane.reports} openDoc={actions.openDoc} />
 
       <LaneActivity lane={lane} openAgent={actions.openAgent} />
@@ -258,7 +265,7 @@ export function LaneRow({
         </Text>
       ) : null}
       {!agent ? (
-        <Text style={s.muted}>调度员会话已不存在。在上面「新需求」里选这个需求补充一句，会从本线台账重启；或者直接归档。</Text>
+        <Text style={s.muted}>调度员会话已不存在。在上面「新任务」里选这个需求补充一句，会从本线台账重启；或者直接归档。</Text>
       ) : null}
 
       {pending ? (
