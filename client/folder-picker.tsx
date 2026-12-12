@@ -70,7 +70,7 @@ export function FolderPicker(props: {
         const { paths, unresolved: names } = resolveByName(dropped.folders, known);
         add(paths);
         setUnresolved(names);
-        setOthers([...dropped.others, ...dropped.images.map((image) => image.name)]);
+        setOthers([...dropped.others, ...dropped.images.map((image) => image.name), ...dropped.docs.map((doc) => doc.name)]);
       },
     },
     props.open,

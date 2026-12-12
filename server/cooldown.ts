@@ -14,10 +14,13 @@ export const COOLDOWN_MS = 30 * 60_000;
 /** A reset time further out than this is not trusted; the family comes back after this long anyway. */
 export const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 const USAGE_FALLBACK_MS = 60 * 60_000;
+/** The longest a reset given as a span ("resets in 128h…") is trusted. */
+export const SPAN_COOLDOWN_MS = 8 * 24 * 60 * 60_000;
 
 const CAPACITY = /no capacity available|\bUNAVAILABLE\b.*\b503\b|\(code 503\)|\b503 Service Unavailable|overloaded/i;
 const RATE = /rate[ _-]?limit|\b429\b|too many requests|RESOURCE_EXHAUSTED/i;
-const USAGE = /hit your [\w-]+ limit|usage limit|limit reached|quota (?:exceeded|exhausted)|out of credits/i;
+// Antigravity says "⚠ Individual quota reached … Resets in 128h50m17s"; unmatched, the spent account is picked again and again.
+const USAGE = /hit your [\w-]+ limit|usage limit|limit reached|quota (?:exceeded|exhausted|reached)|out of credits/i;
 
 /** The cooldown a worker's failure calls for, or null when the failure says nothing about the provider's capacity. */
 export function cooldownFor(family: string | null, detail: string | null, now: number): Cooldown | null {
@@ -25,7 +28,10 @@ export function cooldownFor(family: string | null, detail: string | null, now: n
   const at = now;
   if (USAGE.test(detail)) {
     const reset = resetTime(detail, now);
-    const until = reset !== null && reset - now <= MAX_COOLDOWN_MS ? reset : now + (reset !== null ? MAX_COOLDOWN_MS : USAGE_FALLBACK_MS);
+    // "Resets in 128h50m17s" is the provider's own count, not a clock guessed into a zone: trust it up to a week, so a
+    // spent account is not retried (and a card wasted) every 6 hours.
+    const cap = /resets?\s+in\s+\d/i.test(detail) ? SPAN_COOLDOWN_MS : MAX_COOLDOWN_MS;
+    const until = reset !== null && reset - now <= cap ? reset : now + (reset !== null ? cap : USAGE_FALLBACK_MS);
     return { family, until, reason: "用量到上限", at };
   }
   if (CAPACITY.test(detail)) return { family, until: now + COOLDOWN_MS, reason: "报 503 没容量", at };
@@ -58,6 +64,11 @@ export function cooldownReason(cooldown: Cooldown, zone?: string): string {
  * null when the text names no reset time, or a zone this runtime doesn't know.
  */
 export function resetTime(detail: string, now: number): number | null {
+  const span = /resets?\s+in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(detail);
+  if (span && span.slice(1).some(Boolean)) {
+    const [d, h, m, s] = span.slice(1).map((part) => Number(part ?? 0));
+    return now + (((d * 24 + h) * 60 + m) * 60 + s) * 1000;
+  }
   const match = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([A-Za-z_]+\/[A-Za-z_\/]+)\))?/i.exec(detail);
   if (!match) return null;
   let hour = Number(match[1]);

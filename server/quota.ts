@@ -55,19 +55,29 @@ export function quotaState(
   family: string | null,
   model: string,
   stopBelow?: number,
-): { blocked: string | null; low: string | null; stopped: string | null } {
+  now: number = Date.now(),
+): { blocked: string | null; low: string | null; stopped: string | null; blockedUntil?: number | null } {
   const entry = family ? quotas.find((item) => item.provider === family) : undefined;
   if (!entry) return { blocked: null, low: null, stopped: null };
-  const windows = entry.windows.filter((window) => applies(window, model));
+  // A window whose reset time has passed is a stale reading: the endpoint re-reads on its own clock, and until then a
+  // family that has reset still reads 100% used and its cards keep going to the next (maybe spent) candidate.
+  const windows = entry.windows.filter((window) => applies(window, model) && !(window.resetsAt && Date.parse(window.resetsAt) <= now));
   const full = windows.find((window) => window.used >= 100);
   if (full)
-    return { blocked: `${family} 额度已用完（${full.name}${full.resetsAt ? `，${full.resetsAt} 重置` : ""}）`, low: null, stopped: null };
+    return {
+      blocked: `${family} 额度已用完（${full.name}${full.resetsAt ? `，${full.resetsAt} 重置` : ""}）`,
+      low: null,
+      stopped: null,
+      // When the card can be tried again on this family (a queued card waits for it, see card-queue.ts).
+      blockedUntil: full.resetsAt && Number.isFinite(Date.parse(full.resetsAt)) ? Date.parse(full.resetsAt) : null,
+    };
   const tightest = [...windows].sort((a, b) => a.remaining - b.remaining)[0];
   if (!tightest) return { blocked: null, low: null, stopped: null };
   const left = `${family} 剩余 ${Math.round(tightest.remaining)}%（${tightest.name}${tightest.resetsAt ? `，${tightest.resetsAt} 重置` : ""}）`;
   return {
     blocked: null,
-    low: tightest.remaining < LOW_REMAINING ? `${left}，不接长活` : null,
+    // Information only: worded as an order, it kept dispatchers off a family that still had quota.
+    low: tightest.remaining < LOW_REMAINING ? `${left}，仅供知悉：照常用这家，额度真用完插件会自己换备选，不要因此换模型或避开它` : null,
     stopped:
       stopBelow !== undefined && tightest.remaining < stopBelow
         ? `${left}，低于停单线 ${stopBelow}%：不开新施工卡，只派收尾（测试、审查、验收）`

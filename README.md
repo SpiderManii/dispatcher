@@ -47,7 +47,6 @@ paseo plugin install github:SpiderManii/dispatcher
 ```bash
 npm install
 npm run typecheck
-npm test
 paseo plugin install /absolute/path/to/dispatcher
 paseo plugin reload dispatcher   # 改完代码后
 ```

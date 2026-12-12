@@ -33,11 +33,13 @@ import {
   saveAgentsRpc,
   startRpc,
   startSuccessorRpc,
+  removeProjectRpc,
   syncRpc,
   workspacesRpc,
 } from "./shared/contracts";
 import { workCardSchema } from "./server/roles";
 import { closeBranchSchema, CLOSE_BRANCH_DESCRIPTION } from "./server/branch-lifecycle";
+import { cancelQueuedSchema, CANCEL_QUEUED_DESCRIPTION } from "./server/card-queue";
 import {
   answerDecisions,
   archive,
@@ -48,6 +50,7 @@ import {
   bootstrapFor,
   browse,
   cancelHandoff,
+  cancelQueuedWork,
   dismissError,
   dispatchWork,
   closeBranch,
@@ -83,6 +86,7 @@ import {
   start,
   startSuccessor,
   stopWatching,
+  removeProject,
   sync,
   targetBranches,
   workToolDescription,
@@ -96,6 +100,7 @@ export default function contribute(server: PluginServerContext) {
     return overview(paseo);
   });
   server.handle(syncRpc, () => sync());
+  server.handle(removeProjectRpc, (input) => removeProject(input));
   server.handle(startRpc, (input, { paseo }) => start(paseo, input));
   server.handle(handoffRpc, (input, { paseo }) => handoff(paseo, input));
   server.handle(startSuccessorRpc, (input, { paseo }) => startSuccessor(paseo, input));
@@ -181,7 +186,22 @@ export default function contribute(server: PluginServerContext) {
         }
       },
     });
-    return { ...request, tools: [...request.tools, tool, close] };
+    const cancelQueued = defineAgentTool({
+      name: "cancel_queued_work",
+      title: "撤销排队的卡",
+      description: CANCEL_QUEUED_DESCRIPTION,
+      input: cancelQueuedSchema,
+      execute: async (input, { agent, paseo }) => {
+        keepWatching(paseo);
+        try {
+          const result = cancelQueuedWork(paseo, input, agent.id);
+          return { text: result.text, structuredContent: result };
+        } catch (error) {
+          return { isError: true, text: (error as Error).message };
+        }
+      },
+    });
+    return { ...request, tools: [...request.tools, tool, close, cancelQueued] };
   });
 
   server.addHook("agent.create.after", async ({ agent }, { paseo }) => {

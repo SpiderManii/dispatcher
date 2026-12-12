@@ -7,6 +7,8 @@ export type LaneEventKind =
   | "failed"
   | "interrupted"
   | "stuck"
+  /** A running worker passed the long-session token limit (worker-watch.ts). */
+  | "long"
   | "gone"
   | "canceled"
   | "answered"
@@ -32,7 +34,11 @@ export type LaneEventKind =
   /** The user decided the requirement needs no review, from the page. */
   | "review_waived"
   /** A merged-back branch was closed: its workspaces, worktree and local branch removed. `detail`: branch → landing. */
-  | "branch_closed";
+  | "branch_closed"
+  /** dispatch_work found no room (total, Claude or same-worktree writer) and kept the card in the plugin's queue. */
+  | "card_queued"
+  /** A queued card left the queue without starting: cancelled, refused at start, or its lane was archived. `detail`: why. */
+  | "card_dropped";
 
 export interface LaneEvent {
   at: string;

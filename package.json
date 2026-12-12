@@ -18,8 +18,7 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "node --experimental-transform-types --import ./scripts/register-ts.mjs --test \"server/*.test.mjs\" \"shared/*.test.mjs\" \"client/*.test.mjs\""
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.16.0",

@@ -57,6 +57,7 @@ export function QueueList(props: {
                       item.projects.join(" + "),
                       `排队于 ${relativeTime(item.queuedAt)}`,
                       item.images > 0 ? `附图 ${item.images}` : "",
+                      item.docs ? `附文档 ${item.docs}` : "",
                       props.showDispatcher ? item.dispatcherName : "",
                     ]
                       .filter(Boolean)

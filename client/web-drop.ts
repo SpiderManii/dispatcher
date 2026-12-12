@@ -43,7 +43,13 @@ interface WebNode {
 
 const web = globalThis as unknown as {
   document?: { createElement(tag: string): any };
-  FileReader?: new () => { onload: (() => void) | null; onerror: (() => void) | null; result: unknown; readAsDataURL(file: WebFile): void };
+  FileReader?: new () => {
+    onload: (() => void) | null;
+    onerror: (() => void) | null;
+    result: unknown;
+    readAsDataURL(file: WebFile): void;
+    readAsText(file: WebFile, encoding?: string): void;
+  };
 };
 
 /** An image ready to send: base64 without the `data:` prefix, plus a data URI for the thumbnail. */
@@ -56,17 +62,29 @@ export interface PickedImage {
   bytes: number;
 }
 
+/** A Markdown file ready to send: its text. */
+export interface PickedDoc {
+  id: string;
+  name: string;
+  text: string;
+  bytes: number;
+}
+
 export interface Dropped {
   folders: DroppedFolder[];
   images: WebFile[];
-  /** Names of dropped files that are neither folders nor images. */
+  /** Markdown files (.md, .markdown). */
+  docs: WebFile[];
+  /** Names of dropped files that are neither folders, images nor Markdown. */
   others: string[];
 }
 
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/** By name: a browser often reports Markdown as an empty or generic type. */
+const DOC_NAME = /\.(md|markdown)$/i;
 
 function sortItems(transfer: WebDataTransfer | null | undefined): Dropped {
-  const dropped: Dropped = { folders: [], images: [], others: [] };
+  const dropped: Dropped = { folders: [], images: [], docs: [], others: [] };
   if (!transfer) return dropped;
   const items = Array.from(transfer.items ?? []);
   // Items carry the directory flag; fall back to the plain file list when a client gives no items.
@@ -78,6 +96,7 @@ function sortItems(transfer: WebDataTransfer | null | undefined): Dropped {
     if (!file) continue;
     if (entry?.isDirectory) dropped.folders.push({ name: file.name, path: file.path || null });
     else if (IMAGE_TYPES.has(file.type)) dropped.images.push(file);
+    else if (DOC_NAME.test(file.name)) dropped.docs.push(file);
     else dropped.others.push(file.name);
   }
   return dropped;
@@ -113,7 +132,7 @@ export function useFileDrop(
     };
     const paste = (event: WebEvent) => {
       const dropped = sortItems(event.clipboardData);
-      if (dropped.images.length === 0) return; // plain text pastes go to the text box as usual
+      if (dropped.images.length === 0 && dropped.docs.length === 0) return; // plain text pastes go to the text box as usual
       event.preventDefault();
       handlers.onPaste?.(dropped);
     };
@@ -150,6 +169,29 @@ export function readImage(file: WebFile): Promise<PickedImage> {
     };
     reader.onerror = () => reject(new Error(`读不了图片 ${file.name}`));
     reader.readAsDataURL(file);
+  });
+}
+
+export function readDoc(file: WebFile): Promise<PickedDoc> {
+  return new Promise((resolve, reject) => {
+    if (!web.FileReader) return reject(new Error("当前客户端不支持读取文件"));
+    const reader = new web.FileReader();
+    reader.onload = () => resolve({ id: `doc-${Date.now()}-${nextId++}`, name: file.name, text: String(reader.result), bytes: file.size });
+    reader.onerror = () => reject(new Error(`读不了文件 ${file.name}`));
+    reader.readAsText(file, "utf-8");
+  });
+}
+
+/** Opens the system file dialog for Markdown files. Resolves with nothing when cancelled or off the web. */
+export function chooseDocs(): Promise<WebFile[]> {
+  return new Promise((resolve) => {
+    if (!isWeb || !web.document) return resolve([]);
+    const input = web.document.createElement("input");
+    input.type = "file";
+    input.accept = ".md,.markdown,text/markdown";
+    input.multiple = true;
+    input.onchange = () => resolve(Array.from((input.files ?? []) as ArrayLike<WebFile>));
+    input.click();
   });
 }
 

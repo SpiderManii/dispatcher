@@ -15,9 +15,10 @@ const USER_ONLY = /push|推送|推到远[程端]|合入\s*dev|合\s*dev|合到\s
 /**
  * Blocked on something only the user can do on their side: starting Docker, signing in, a password or a code, a manual
  * step on their machine. Answering for them just retries into the same wall. The dispatcher can say so with 「（等用户）」.
- * 「【冲突】」 is two lanes on the same files: only the user knows which work goes first.
+ * 「【冲突】」 is two lanes on the same files: only the user knows which work goes first. 「【手工派】」 is a session the
+ * dispatcher started around dispatch_work: answering it for the user would let the dispatcher approve its own bypass.
  */
-const NEEDS_USER = /【冲突】|（等用户）|\(等用户\)|等你|你确认|你先|需要你|你手动|你本机|本机.{0,6}(启动|开|装|登录)|登录|验证码|二次验证|VPN|密码|账号/i;
+const NEEDS_USER = /【冲突】|【手工派】|（等用户）|\(等用户\)|等你|你确认|你先|需要你|你手动|你本机|本机.{0,6}(启动|开|装|登录)|登录|验证码|二次验证|VPN|密码|账号/i;
 
 export function userOnly(text: string): boolean {
   return USER_ONLY.test(text) || NEEDS_USER.test(text);

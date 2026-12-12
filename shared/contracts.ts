@@ -113,6 +113,8 @@ export const laneView = z.object({
   running: z.array(
     z.object({ id: z.string(), title: z.string().nullable(), since: z.string().nullable(), provider: z.string(), role: z.string().nullable() }),
   ),
+  /** Cards the plugin holds back until a place opens (total or Claude cap, or the worktree has a writer). */
+  queued: z.array(z.object({ id: z.string(), title: z.string(), position: z.number(), waiting: z.string() })).optional(),
   stage: laneStage.nullable(),
   /** Worker notices queued for the dispatcher, not delivered yet: the lane is not quiet while there are some. */
   pendingNotices: z.number(),
@@ -171,6 +173,7 @@ export const queuedView = z.object({
   summary: z.string().nullable(),
   projects: z.array(z.string()),
   images: z.number(),
+  docs: z.number().optional(),
   queuedAt: z.string(),
   /** 1 is next. */
   position: z.number(),
@@ -431,6 +434,8 @@ export const assignRpc = defineRpc({
     images: z
       .array(z.object({ name: z.string().optional(), mimeType: z.string().min(1), data: z.string().min(1) }))
       .optional(),
+    /** Markdown files (a spec, notes, a bug report) attached to the task; text, UTF-8. Limits are checked on the server. */
+    docs: z.array(z.object({ name: z.string().min(1), text: z.string() })).optional(),
   }),
   output: z.object({
     dispatcherId: z.string(),
@@ -594,6 +599,13 @@ export const landLaneRpc = defineRpc({
   output: z.object({ sent: z.boolean(), unlanded: z.array(unlandedBranch), toIntegrate: z.array(toIntegrate) }),
 });
 
+/** Takes a project out of the registry; the repo and its documents are left alone. */
+export const removeProjectRpc = defineRpc({
+  name: "dispatch.remove-project",
+  input: z.object({ projectId: z.string().min(1) }),
+  output: z.object({ id: z.string(), name: z.string(), kept: z.array(z.string()) }),
+});
+
 export const syncRpc = defineRpc({
   name: "dispatch.sync",
   input: z.object({}),
@@ -676,6 +688,8 @@ export const enqueueRpc = defineRpc({
     images: z
       .array(z.object({ name: z.string().optional(), mimeType: z.string().min(1), data: z.string().min(1) }))
       .optional(),
+    /** Markdown files (a spec, notes, a bug report) attached to the task; text, UTF-8. Limits are checked on the server. */
+    docs: z.array(z.object({ name: z.string().min(1), text: z.string() })).optional(),
     kind: z.enum(WORK_KINDS).optional(),
   }),
   output: z.object({ id: z.string(), position: z.number(), started: z.boolean() }),

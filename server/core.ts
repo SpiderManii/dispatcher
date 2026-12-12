@@ -20,12 +20,22 @@ import { SENSITIVE_KINDS } from "./sensitive";
 import { readableSummary } from "../shared/lane-text";
 import { WORK_KINDS, kindStartStage, type WorkKind } from "../shared/work-kind";
 import { resolveHome } from "./layout-migrate";
+import { DEFAULT_OPEN_SESSIONS } from "./parallel-split";
 
 export const LABEL_ROLE = "dispatch-center/role";
 export const LABEL_DISPATCHER = "dispatch-center/dispatcher";
 const GENERATED_MARK = "<!-- dispatcher:generated -->";
 
 const slug = z.string().regex(/^[a-z][a-z0-9-]*$/, "只能用小写字母、数字和连字符，且以字母开头");
+
+const candidateSchema = z
+  .object({
+    profile: z.string().optional(),
+    provider: z.string().optional(),
+    modeId: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
+  })
+  .refine((item) => Boolean(item.profile) !== Boolean(item.provider), "profile 和 provider 只能且必须写一个");
 
 export const registrySchema = z.object({
   version: z.literal(1),
@@ -63,7 +73,9 @@ export const registrySchema = z.object({
   ),
   /**
    * Parallel dispatcher sessions ("会话线"): defaults 5 in total, 3 per project.
-   * Running worker sessions across all lanes (§1.4): defaults 3 in total, 2 of them Claude.
+   * Running worker sessions across all lanes (§1.4): defaults 3 in total, 2 of them Claude. A card over either limit
+   * waits in the plugin's queue instead of being refused. `tempWorktrees` is how many extra worktrees one requirement
+   * may open besides the 收口分支's own (default 2); the plugin's reminder texts and its threshold read it.
    */
   limits: z
     .object({
@@ -71,6 +83,11 @@ export const registrySchema = z.object({
       sessionsPerProject: z.number().int().min(1).optional(),
       agents: z.number().int().min(1).optional(),
       claudeAgents: z.number().int().min(0).optional(),
+      tempWorktrees: z.number().int().min(0).optional(),
+      /** Cap on open sessions per provider family; at the cap the oldest finished worker is archived first. */
+      openSessions: z.record(z.string(), z.number().int().min(1)).optional(),
+      /** Input tokens past which a running worker counts as a long session and the dispatcher is told (worker-watch.ts). */
+      longSessionTokens: z.number().int().min(100_000).optional(),
     })
     .optional(),
   /**
@@ -99,19 +116,14 @@ export const registrySchema = z.object({
         must: z.array(z.string().min(1)).optional(),
         /** Whether this role writes code, so its cards can need a review. Without it: every role but split, review, architect, test and deploy. */
         writesCode: z.boolean().optional(),
-        candidates: z
-          .array(
-            z
-              .object({
-                profile: z.string().optional(),
-                provider: z.string().optional(),
-                modeId: z.string().optional(),
-                thinkingOptionId: z.string().optional(),
-              })
-              .refine((item) => Boolean(item.profile) !== Boolean(item.provider), "profile 和 provider 只能且必须写一个"),
-          )
-          // Empty means "the first ready provider", so a role works before anyone picks a model for it.
-          .default([]),
+        // Empty means "the first ready provider", so a role works before anyone picks a model for it.
+        candidates: z.array(candidateSchema).default([]),
+        /**
+         * The higher tier, tried in order like `candidates`: a review of a sensitive change or a deep-dive round, a
+         * code-writing card with a sensitive change, a split card on a sensitive requirement. Without it the role
+         * keeps `candidates`.
+         */
+        escalated: z.array(candidateSchema).optional(),
       }),
     )
     .optional(),
@@ -141,6 +153,10 @@ export interface Limits {
   sessionsPerProject: number;
   agents: number;
   claudeAgents: number;
+  tempWorktrees: number;
+  openSessions: Record<string, number>;
+  /** Undefined: the watch's own default. */
+  longSessionTokens?: number;
 }
 export function limitsOf(registry: Registry): Limits {
   return {
@@ -148,6 +164,9 @@ export function limitsOf(registry: Registry): Limits {
     sessionsPerProject: registry.limits?.sessionsPerProject ?? 3,
     agents: registry.limits?.agents ?? 3,
     claudeAgents: registry.limits?.claudeAgents ?? 2,
+    tempWorktrees: registry.limits?.tempWorktrees ?? 2,
+    openSessions: { ...DEFAULT_OPEN_SESSIONS, ...(registry.limits?.openSessions ?? {}) },
+    longSessionTokens: registry.limits?.longSessionTokens,
   };
 }
 
@@ -232,6 +251,7 @@ const queuedSchema = z.object({
   task: z.string().nullable(),
   branches: z.record(z.string(), z.object({ name: z.string(), base: z.string().optional() })).optional(),
   images: z.array(z.object({ file: z.string(), name: z.string().optional(), mimeType: z.string() })).default([]),
+  docs: z.array(z.object({ file: z.string(), name: z.string() })).default([]),
   acceptance: z.string().nullable().default(null),
   queuedAt: z.string(),
   kind: z.enum(WORK_KINDS).optional(),
@@ -543,7 +563,7 @@ export function renderAgentsFile(input: {
     "",
     "- 只跟进、send、归档本线台账里登记的、由本线（含前任）派出的执行会话。`paseo ls` 里的其他会话（用户自己开的、其他会话线或调度员的、来历不明的）一律不 send、不归档、不接管、不写进本线台账；看起来相关时，列出会话 ID 回报用户确认。",
     "- 派单的 cwd（`dispatch_work` 的 cwd 字段，手动派时的 `--cwd`）必须指向目标项目的仓库或 worktree，禁止在本调度目录里开执行会话，也不要在这里另开调度员会话；要多一条会话线，由用户在调度员页面开。",
-    "- 回复用户时提到的文件（原型、截图、报告、状态文件）一律写成 Markdown 链接 `[文件名](/绝对路径)`，一个文件一个链接，截图也一张一个：不写成反引号里的路径（点不了），也不写 `进度/…` 这样的相对路径（页面按你的工作目录解析，项目文件不在这里，点了找不到）。",
+    "- 回复用户时提到的文件（原型、截图、报告、状态文件）一律写成 Markdown 链接 `[文件名](/绝对路径)`，一个文件一个链接，截图也一张一个：不写成反引号里的路径（点不了），也不写 `进度/…` 这样的相对路径（页面按你的工作目录解析，项目文件不在这里，点了找不到）。链接只给已经在磁盘上的文件：派出去的卡还没写完的产物（清单、报告、截图）先用普通文字写文件名，不加链接；卡完成、状态文件写了产出后，先确认文件存在（`ls` 一下），再把链接贴给用户，不要在派单当下就贴，否则用户点开是「找不到文件」。",
     "",
     "## 台账",
     "",
@@ -563,11 +583,12 @@ export function renderAgentsFile(input: {
     "- 你的核心工作：看用户这句话属于哪个角色的强项，就派给它；跨多个强项就拆开分别派。不亲自施工，也不把拿不准的活都归给测试。",
     "- 流程按活的轻重走（第 2 节）：查询读几处文件能答的自己答，要跑代码、连库的派只读卡（`readOnly: true`），都不过拆分；明确的 bug 一张卡修完带测试提交，不过拆分、不派独立测试卡；只有新功能、跨模块的多步骤改动才先拆分。拿不准先按轻的走，执行中发现超出再升级。",
     "- 派执行会话用 `dispatch_work` 工具。你只判断活归哪个角色并写一句理由，再交齐任务卡字段；模型、模式、thinking、并行上限、建工作区由插件完成。第 3 节的具体模型以工具返回为准，分工表在调度员页面查看。",
-    "- 额度由插件查（第 4 节）：用完的家自动跳过，剩余不足 30% 时结果会提醒不接长活。执行会话报 503 没容量、被限流或用量到上限时，插件会让那一家歇 30 分钟（报错写了重置时间就到重置时间），这期间派单自动换下一个备选，结果里写明跳过原因；不用自己填 `avoid`，只有用户点名避开时才填。",
-    "- 工具拒绝（到并行上限、任务卡不合格、备选都不可用、同名卡在跑）时不绕过：排队或上报。工具报超时也不算没有工具，照结果里的提示等 5 分钟再派，不手工补派。只有会话里没有这个工具时，才按第 5 节用 `paseo run`，并在回报里说明。",
+    "- 额度由插件查（第 4 节）：用完的家自动跳过，剩余不足 30% 时结果里会写剩余多少，仅供知悉：照常用插件选的模型，不要因此换模型、填 `avoid` 或绕开 `dispatch_work`，真用完插件会自己换备选。执行会话报 503 没容量、被限流或用量到上限时，插件会让那一家歇 30 分钟（报错写了重置时间就到重置时间），这期间派单自动换下一个备选，结果里写明跳过原因；备选全都没额度时插件把卡排队，到最早的重置时间自动续派并通知你，不用重派、不用建心跳；不用自己填 `avoid`，只有用户点名避开时才填。",
+    "- 工具拒绝（到并行上限、任务卡不合格、备选都不可用、同名卡在跑）时不绕过：排队或上报。工具报超时也不算没有工具，照结果里的提示等 5 分钟再派，不手工补派。只有会话里没有这个工具时，才按第 5 节用 `paseo run`，并在回报里说明。备选都不可用时不准用 `paseo run` 换成角色候选以外的模型，复制插件标签也不行；不是 `dispatch_work` 开的会话，插件会直接停掉归档，并在「待用户拍板」记一条【手工派】（只能用户勾，你不要改）。用户点名某张卡用某个模型时，把原话原样填进任务卡 `userModel`，插件核对后照派。",
     "- 派出后结束本轮，等插件的执行会话状态通知（第 6 节）；不建心跳，台账「在跑」表的行插件已写好。",
     "- 开分支、删分支跟着活走：卡的 cwd 不存在时 `dispatch_work` 从收口分支开好分支和 worktree；临时分支验收通过就合回收口分支（不等用户点头），回归测试通过后立刻用 `close_branch` 收尾，插件核对后撤 worktree、删本地分支。合进 dev、推送、部署仍须用户点头。",
-    "- 敏感改动（第 9 节：鉴权、迁移、密钥、对外接口格式）插件会从施工卡的标题、任务、范围、点名文件和提交命令里自己认，认出来会在 `dispatch_work` 结果里写明；卡面看不出来而你判断是的，填任务卡 `sensitive`。这种需求验收时派 review 角色只读审查一次，问题清单交用户，不返工、不重审；审查结束前页面不放行合回，所以审查结束前不要写「待合回」。用户在页面点了「不用审查」的，以用户为准。",
+    "- 审查分档（第 9 节）：普通改动（不是小活、不是明确的 bug）验收通过后派 review 角色审一次（普通档），作合回前一闸；小活和不敏感的明确 bug 不审。敏感改动（鉴权、迁移、密钥、对外接口格式、并发、钱路）插件会从施工卡的标题、任务、范围、点名文件和提交命令里自己认，认出来会在 `dispatch_work` 结果里写明；卡面看不出来而你判断是的，填任务卡 `sensitive`。敏感改动派 review 角色只读审查一次，插件自动用 xhigh 档，不降档；问题清单交用户；审查结束前页面不放行合回，所以审查结束前不要写「待合回」。用户在页面点了「不用审查」的，以用户为准。各档用哪个模型见第 3 节，以 `dispatch_work` 结果为准。",
+    "- 深挖：普通档审查标出带证据的严重问题时，再派一张审查卡，填 `deep: true`，任务里逐条列出这几条和证据，插件用 xhigh 档，只判这几条成不成立，不全量重审；每个需求最多一次。返修后由测试角色测，不再审。审查卡的 `dispatch_work` 结果会写明用了哪一档、哪个模型、为什么，审查结束把这行记进台账「最近完成」。普通档的备选都不可用：不派审查，台账记一行「未审（额度）」，不挡合回；敏感改动和深挖不降档，等额度并上报用户。",
     "",
     "## 页面指派（以本节为准）",
     "",
@@ -1397,6 +1418,57 @@ export function imagesNote(files: string[]): string {
   ].join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Markdown files attached to an assignment: a spec, notes, a bug report. Text, so they travel as text and are kept on
+// disk next to the images; the dispatcher reads them from there and hands the paths to workers.
+
+export interface PromptDoc {
+  name: string;
+  /** The file's text, UTF-8. */
+  text: string;
+}
+
+export const DOC_LIMITS = { count: 5, bytes: 200 * 1024, totalBytes: 600 * 1024 };
+
+const DOC_NAME = /\.(md|markdown)$/i;
+const docBytes = (doc: PromptDoc) => Buffer.byteLength(doc.text, "utf8");
+
+/** Throws a message for the user when the files can't be attached as they are. */
+export function checkDocs(docs: PromptDoc[]): void {
+  if (docs.length > DOC_LIMITS.count) throw new Error(`最多附 ${DOC_LIMITS.count} 个文档，现在 ${docs.length} 个`);
+  const kb = (bytes: number) => `${Math.ceil(bytes / 1024)}KB`;
+  for (const doc of docs) {
+    if (!DOC_NAME.test(doc.name)) throw new Error(`只收 Markdown 文件（.md、.markdown），「${doc.name}」不是`);
+    if (docBytes(doc) > DOC_LIMITS.bytes) throw new Error(`文档「${doc.name}」有 ${kb(docBytes(doc))}，单个上限 ${kb(DOC_LIMITS.bytes)}`);
+  }
+  const total = docs.reduce((sum, doc) => sum + docBytes(doc), 0);
+  if (total > DOC_LIMITS.totalBytes) throw new Error(`文档合计 ${kb(total)}，上限 ${kb(DOC_LIMITS.totalBytes)}`);
+}
+
+/** Saves the documents next to the images, under attachments/<lane>/. The original name is kept in the file name. */
+export function saveDocs(layout: Layout, dispatcherId: string, laneId: string, docs: PromptDoc[], now = new Date()): string[] {
+  if (docs.length === 0) return [];
+  const dir = path.join(layout.dispatcherDir(dispatcherId), "attachments", laneId);
+  mkdirSync(dir, { recursive: true });
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+  return docs.map((doc, index) => {
+    const stem = doc.name.replace(/\.[^.]*$/, "").replace(/[^\p{L}\p{N}_-]+/gu, "_").slice(0, 60) || "doc";
+    const file = path.join(dir, `${stamp}-doc${index + 1}-${stem}.md`);
+    writeFileSync(file, doc.text, "utf8");
+    return file;
+  });
+}
+
+/** Tells the dispatcher where the attached documents are: read them first, and give workers the paths, not a retelling. */
+export function docsNote(files: string[]): string {
+  if (files.length === 0) return "";
+  return [
+    `【附文档】用户随需求附了 ${files.length} 个 Markdown 文件，存在本地：`,
+    ...files.map((file) => `- ${file}`),
+    "先读一遍再分诊，它们是这次需求的依据。派单时把相关文档的路径写进任务卡的点名文件，让 worker 自己读；不要把文档转述成大段文字。",
+  ].join("\n");
+}
+
 export function assignmentPrompt(input: {
   registry: Registry;
   targets: TargetProject[];
@@ -1590,13 +1662,75 @@ const DOC_LIMIT = 256 * 1024;
 
 /** Reads a text file that lives inside the dispatch home; refuses anything outside it. */
 /** Files under the dispatch home, or under the extra roots given (projects' 进度 folders, for workers' status files). */
+const DIR_LIST_LIMIT = 200;
+
+/** A folder shown as text: folders first, then files with sizes, capped so a screenshot folder stays readable. */
+export function describeDirectory(target: string, modifiedAt: Date) {
+  const entries = readdirSync(target, { withFileTypes: true })
+    .filter((entry) => !entry.name.startsWith("."))
+    .map((entry) => {
+      const dir = entry.isDirectory();
+      let size = 0;
+      if (!dir) {
+        try {
+          size = statSync(path.join(target, entry.name)).size;
+        } catch {
+          // A broken link is still listed, just without a size.
+        }
+      }
+      return { name: entry.name, dir, size };
+    })
+    .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name, "zh"));
+  const kb = (bytes: number) => (bytes < 1024 ? `${bytes}B` : `${(bytes / 1024).toFixed(1)}K`);
+  const shown = entries.slice(0, DIR_LIST_LIMIT);
+  const lines = shown.map((entry) => (entry.dir ? `- ${entry.name}/` : `- ${entry.name}（${kb(entry.size)}）`));
+  const more = entries.length > shown.length ? [`……还有 ${entries.length - shown.length} 项没列出`] : [];
+  return {
+    path: target,
+    modifiedAt: modifiedAt.toISOString(),
+    truncated: more.length > 0,
+    content: [`这是一个文件夹，共 ${entries.length} 项。页面只能读文本文件，要看里面的文件请在访达里打开：`, target, "", ...lines, ...more].join("\n"),
+  };
+}
+
+/**
+ * Files the page never shows, even inside an allowed folder: environment files, keys and Git internals can hold
+ * credentials, and a link in a reply is not a reason to put them on screen.
+ */
+export function isSecretPath(target: string): boolean {
+  const parts = target.split(path.sep);
+  if (parts.includes(".git") || parts.includes(".ssh")) return true;
+  const name = path.basename(target).toLowerCase();
+  return (
+    /^\.env(\..*)?$/.test(name) ||
+    /\.(pem|key|p12|pfx|keystore|jks)$/.test(name) ||
+    /^id_(rsa|dsa|ecdsa|ed25519)/.test(name) ||
+    /^(credentials|secrets?)(\..*)?$/.test(name)
+  );
+}
+
 export function readDocument(layout: Layout, file: string, extraRoots: readonly string[] = []) {
   const target = canonical(file);
   const roots = [layout.home, ...extraRoots].map((root) => canonical(root));
-  if (!roots.some((root) => isInside(root, target))) throw new Error(`只能查看调度目录或项目进度目录内的文件：${file}`);
+  if (!roots.some((root) => isInside(root, target)))
+    throw new Error(`只能查看调度目录、已登记项目的仓库（含 worktree）、项目说明所在目录和进度目录里的文件：${file}`);
+  if (isSecretPath(target)) throw new Error(`出于安全，不显示环境变量、密钥和 .git 里的文件：${path.basename(target)}`);
   const stat = statSync(target);
+  // Status files often link to a whole folder (设计稿-html, 截图): show what it holds instead of refusing to open it.
+  if (stat.isDirectory()) return describeDirectory(target, stat.mtime);
   if (!stat.isFile()) throw new Error(`不是文件：${file}`);
-  const raw = readFileSync(target, "utf8");
+  const bytes = readFileSync(target);
+  // A screenshot read as text is a wall of garbage; say what it is instead. A NUL byte early on marks binary.
+  if (bytes.subarray(0, 8000).includes(0)) {
+    const kb = Math.max(1, Math.round(bytes.length / 1024));
+    return {
+      path: target,
+      modifiedAt: stat.mtime.toISOString(),
+      truncated: false,
+      content: `这是图片或二进制文件（${kb} KB），页面不能预览。请在访达里打开：\n${target}`,
+    };
+  }
+  const raw = bytes.toString("utf8");
   return {
     path: target,
     modifiedAt: stat.mtime.toISOString(),

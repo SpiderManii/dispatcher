@@ -6,12 +6,14 @@ import { Image, Pressable, Text, View } from "react-native";
 import {
   assignRpc,
   enqueueRpc,
+  removeProjectRpc,
   resolveTargetsRpc,
   type BranchChoice,
   type LaneView,
   type Overview,
   type TargetView,
 } from "../shared/contracts";
+import { ConfirmDialog, type ConfirmRequest } from "./dialogs";
 import { BranchPicker } from "./branch-picker";
 import { KIND_LABEL, WORK_KINDS, type WorkKind } from "../shared/work-kind";
 
@@ -24,10 +26,12 @@ const KIND_HINT: Record<WorkKind, string> = {
 import { laneLabel } from "./lane-row";
 import { FolderPicker } from "./folder-picker";
 import { Banner, Button, Chip, Glyph, basename, errorText, shortId, useKit } from "./ui";
-import { chooseImages, isWeb, readImage, resolveByName, useFileDrop, type Dropped, type PickedImage } from "./web-drop";
+import { chooseDocs, chooseImages, isWeb, readDoc, readImage, resolveByName, useFileDrop, type Dropped, type PickedDoc, type PickedImage } from "./web-drop";
 
 /** Mirrors IMAGE_LIMITS on the server, which has the final say. */
 const IMAGE_MAX = { count: 6, bytes: 5 * 1024 * 1024, totalBytes: 12 * 1024 * 1024 };
+/** Mirrors DOC_LIMITS on the server, which has the final say. */
+const DOC_MAX = { count: 5, bytes: 200 * 1024, totalBytes: 600 * 1024 };
 
 const BUSY = new Set(["running", "initializing"]);
 
@@ -49,6 +53,18 @@ export function AssignPanel(props: {
   const callResolve = useRpc(resolveTargetsRpc);
   const callAssign = useRpc(assignRpc);
   const callEnqueue = useRpc(enqueueRpc);
+  const callRemoveProject = useRpc(removeProjectRpc);
+  // 移除项目 mode: each registered project shows a ✕. It only edits the registry; the files stay where they are.
+  const [removing, setRemoving] = useState(false);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const removeProject = useMutation({
+    mutationFn: callRemoveProject,
+    onSuccess: (result) => {
+      toast.show(`已从登记里删除「${result.name}」，仓库和说明文件没动`, { variant: "success" });
+      props.refresh();
+    },
+    onError: (error) => toast.error(errorText(error)),
+  });
 
   const [selected, setSelected] = useState<string[]>([]);
   const [chosenDispatcher, setChosenDispatcher] = useState<string | null>(null);
@@ -64,6 +80,7 @@ export function AssignPanel(props: {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [branchChoices, setBranchChoices] = useState<Record<string, BranchChoice>>({});
   const [images, setImages] = useState<PickedImage[]>([]);
+  const [docs, setDocs] = useState<PickedDoc[]>([]);
   const [dropHover, setDropHover] = useState(false);
   const panelRef = useRef<View>(null);
 
@@ -96,6 +113,17 @@ export function AssignPanel(props: {
     [props.data.dispatchers],
   );
 
+  const askRemove = (item: { key: string; label: string; path: string }) => {
+    const projectId = item.key.slice(0, item.key.indexOf(":"));
+    setConfirm({
+      title: `从登记里移除「${item.label}」？`,
+      message: `只是不再把它当作登记项目：仓库、项目说明和进度文件都不会删。会话线、排队的需求或任务卡还在用它时删不掉。以后把这个文件夹拖进「添加项目」会重新登记。`,
+      confirmLabel: "移除",
+      danger: true,
+      onConfirm: () => removeProject.mutate({ projectId }),
+    });
+  };
+
   const addImageFiles = async (files: Dropped["images"]) => {
     if (files.length === 0) return;
     const room = IMAGE_MAX.count - images.length;
@@ -123,18 +151,48 @@ export function AssignPanel(props: {
     if (skipped.length > 0) toast.error(`未加入：${skipped.join("、")}`);
   };
 
-  // Dropping on the panel: images attach to the task, folders join the selection.
+  const addDocFiles = async (files: Dropped["docs"]) => {
+    if (files.length === 0) return;
+    const room = DOC_MAX.count - docs.length;
+    if (room <= 0) return toast.error(`最多附 ${DOC_MAX.count} 个文档`);
+    const tooBig = files.filter((file) => file.size > DOC_MAX.bytes);
+    const accepted = files.filter((file) => file.size <= DOC_MAX.bytes).slice(0, room);
+    try {
+      const read = await Promise.all(accepted.map(readDoc));
+      setDocs((list) => {
+        const next = [...list, ...read.filter((doc) => !list.some((item) => item.name === doc.name && item.text === doc.text))];
+        if (next.reduce((sum, doc) => sum + doc.bytes, 0) > DOC_MAX.totalBytes) {
+          toast.error(`文档合计超过 ${DOC_MAX.totalBytes / 1024}KB，未加入`);
+          return list;
+        }
+        return next;
+      });
+    } catch (error) {
+      toast.error(errorText(error));
+    }
+    const skipped = [
+      ...tooBig.map((file) => `${file.name}（超过 ${DOC_MAX.bytes / 1024}KB）`),
+      ...(files.length - tooBig.length > room ? [`超出 ${DOC_MAX.count} 个的部分`] : []),
+    ];
+    if (skipped.length > 0) toast.error(`未加入：${skipped.join("、")}`);
+  };
+
+  // Dropping on the panel: images and Markdown files attach to the task, folders join the selection.
   useFileDrop(panelRef, {
     onHover: setDropHover,
-    onPaste: (dropped) => void addImageFiles(dropped.images),
+    onPaste: (dropped) => {
+      void addImageFiles(dropped.images);
+      void addDocFiles(dropped.docs);
+    },
     onDrop: (dropped) => {
       void addImageFiles(dropped.images);
+      void addDocFiles(dropped.docs);
       const { paths, unresolved } = resolveByName(dropped.folders, registered.map((item) => item.path));
       const fresh = paths.filter((folder) => !isSelected(folder));
       if (fresh.length > 0) changeSelection([...selected, ...fresh]);
       if (unresolved.length > 0)
         toast.error(`${unresolved.join("、")} 拿不到完整路径，请点「添加项目」把它拖进去或粘贴路径`);
-      if (dropped.others.length > 0) toast.error(`只收图片和文件夹，已忽略：${dropped.others.join("、")}`);
+      if (dropped.others.length > 0) toast.error(`只收图片、Markdown 文件（.md）和文件夹，已忽略：${dropped.others.join("、")}`);
     },
   });
 
@@ -219,6 +277,7 @@ export function AssignPanel(props: {
       setShowAcceptance(false);
       setBranchChoices({});
       setImages([]);
+      setDocs([]);
       reset();
       props.onAssigned(result);
       props.refresh();
@@ -235,6 +294,7 @@ export function AssignPanel(props: {
       setShowAcceptance(false);
       setBranchChoices({});
       setImages([]);
+      setDocs([]);
       reset();
       props.refresh();
     },
@@ -296,9 +356,26 @@ export function AssignPanel(props: {
         </View>
         <View style={s.wrap}>
           {registered.map((item) => (
-            <Chip key={item.key} label={item.label} icon="FolderGit2" selected={isSelected(item.path)} onPress={() => toggle(item.path)} />
+            <Chip
+              key={item.key}
+              label={item.label}
+              icon="FolderGit2"
+              selected={!removing && isSelected(item.path)}
+              tone={removing ? "danger" : undefined}
+              onPress={() => (removing ? askRemove(item) : toggle(item.path))}
+              onRemove={removing ? () => askRemove(item) : undefined}
+            />
           ))}
           <Button small icon="FolderPlus" label="添加项目" onPress={() => setPickerOpen(true)} />
+          {registered.length > 0 ? (
+            <Button
+              small
+              variant="ghost"
+              icon={removing ? "Check" : "Trash2"}
+              label={removing ? "完成" : "移除项目"}
+              onPress={() => setRemoving((on) => !on)}
+            />
+          ) : null}
         </View>
       </View>
 
@@ -493,10 +570,32 @@ export function AssignPanel(props: {
                 disabled={images.length >= IMAGE_MAX.count}
                 onPress={() => void chooseImages().then(addImageFiles)}
               />
-              {images.length === 0 ? <Text style={s.muted}>可粘贴或拖入</Text> : null}
+              <Button
+                small
+                variant="ghost"
+                icon="FileText"
+                label={docs.length > 0 ? `文档 ${docs.length}/${DOC_MAX.count}` : "文档"}
+                hint={`添加 Markdown 文件（.md），最多 ${DOC_MAX.count} 个，单个 ${DOC_MAX.bytes / 1024}KB 以内；也可以拖进来`}
+                disabled={docs.length >= DOC_MAX.count}
+                onPress={() => void chooseDocs().then(addDocFiles)}
+              />
+              {images.length === 0 && docs.length === 0 ? <Text style={s.muted}>图片可粘贴，图片和 .md 文件可拖入</Text> : null}
             </>
           ) : null}
         </View>
+        {isWeb && docs.length > 0 ? (
+          <View style={s.wrap}>
+            {docs.map((doc) => (
+              <Chip
+                key={doc.id}
+                icon="FileText"
+                label={doc.name}
+                trailing={`${Math.max(1, Math.round(doc.bytes / 1024))}KB ✕`}
+                onPress={() => setDocs((list) => list.filter((item) => item.id !== doc.id))}
+              />
+            ))}
+          </View>
+        ) : null}
         {isWeb && images.length > 0 ? (
           <View style={[s.wrap, { gap: 10, paddingTop: 6, paddingRight: 6 }]}>
             {images.map((image) => (
@@ -571,6 +670,7 @@ export function AssignPanel(props: {
               acceptance: acceptance.trim() || undefined,
               branches: !isQuery && Object.keys(chosenBranches).length > 0 ? chosenBranches : undefined,
               images: images.length > 0 ? images.map(({ name, mimeType, data }) => ({ name, mimeType, data })) : undefined,
+              docs: docs.length > 0 ? docs.map(({ name, text }) => ({ name, text })) : undefined,
               kind: workKind === "feature" ? undefined : workKind,
             };
             if (queueing) enqueue.mutate(common);
@@ -596,6 +696,7 @@ export function AssignPanel(props: {
           setPickerOpen(false);
         }}
       />
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
     </View>
   );
 }

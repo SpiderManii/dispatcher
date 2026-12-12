@@ -41,7 +41,8 @@ export interface NeedsInput {
     /** The lane's requirements; absent from older callers, which then count as one requirement following 阶段. */
     requirements?: readonly { done: boolean; id?: string; word?: string | null; synthetic?: boolean }[];
   };
-  stage: { step: string; waiting: boolean } | null;
+  /** `note`: what followed the stage word on the ledger line, such as 「（暂停，已写交接给新调度员）」. */
+  stage: { step: string; waiting: boolean; note?: string | null } | null;
   pendingHandoff: { written: boolean } | null;
   /** Workers running for the lane; null or absent when Paseo could not say, which never counts as quiet. */
   runningWorkers?: number | null;
@@ -64,6 +65,10 @@ const since = (iso: string, now: number) => {
 };
 
 const CONFLICT = "【冲突】";
+
+/** A stage note saying the dispatcher stopped this lane on purpose; with 交接 in it, another lane carries the work on. */
+const PAUSED = /暂停|停止派|不再派/;
+const HANDED_OVER = /交接/;
 
 /** A 需求清单 line's word that puts a button on the page, and the button. */
 const ROW_GATE: Record<string, "merge" | "deploy" | "push"> = { 待合回: "merge", 待部署: "deploy", 待推送: "push" };
@@ -127,7 +132,11 @@ export function laneNeeds(lane: NeedsInput, now: number = Date.now()): Need[] {
     lane.runningWorkers === 0 &&
     (lane.pendingNotices ?? 0) === 0 &&
     !finished;
-  if (quiet && agent.requiresAttention && agent.attentionReason === "finished") {
+  const paused = !!stage?.note && PAUSED.test(stage.note);
+  if (quiet && paused) {
+    // Stopped on purpose, not stalled: nothing is asked of the user. Handed to another lane, it only waits to be archived.
+    if (HANDED_OVER.test(stage!.note!)) needs.push({ kind: "archive", label: "已交接，可归档", tone: "success" });
+  } else if (quiet && agent.requiresAttention && agent.attentionReason === "finished") {
     // It ended its turn talking to the user (a report, a question in chat) and the user has not opened it since.
     needs.push({ kind: "reply", label: "调度员在等你回话", tone: "accent" });
   } else if (quiet && !agent.requiresAttention && agent.lastActivityAt && now - Date.parse(agent.lastActivityAt) > STALL_MS) {

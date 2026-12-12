@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -242,21 +242,52 @@ async function landedElsewhere(
     .split("\n")
     .filter((ref) => own(ref) && !ref.endsWith("/HEAD"))
     .slice(0, LANDED_CANDIDATES);
-  if (candidates.length === 0) return null;
   for (const ref of candidates) {
     // `git cherry` marks each commit missing from the ref with "+", equivalent ones with "-".
     const cherry = await git(directory, ["cherry", ref, head, fork]).catch(() => null);
     if (cherry !== null && cherry.trim() && !cherry.split("\n").some((line) => line.startsWith("+"))) return { ref, how: "patch" };
-    // Merging HEAD into the ref would change nothing: the work is there, squashed or redone and perhaps built on since.
-    // A conflict exits 1 and counts as not landed. Writes the merged tree's objects, which `git gc` later drops.
-    const merged = await git(directory, ["merge-tree", "--write-tree", "--no-messages", ref, head]).catch(() => null);
-    const tree = await git(directory, ["rev-parse", `${ref}^{tree}`]).catch(() => null);
-    if (merged && tree && merged.split("\n")[0].trim() === tree.trim()) return { ref, how: "content" };
+    if (await mergesToNothing(directory, ref, head)) return { ref, how: "content" };
+  }
+  // A branch cut from another one that was squashed in (both then squashed into the 收口分支) has
+  // a fork point the landing branch never contains, so it is not among the candidates above. Recent local branches are
+  // tried by content alone.
+  const tried = new Set(candidates);
+  for (const ref of await recentBranches(directory, LANDED_RECENT)) {
+    if (tried.has(ref) || !own(ref)) continue;
+    if (await mergesToNothing(directory, ref, head)) return { ref, how: "content" };
   }
   return null;
 }
 
+/** How many recently committed local branches the content check also tries. */
+const LANDED_RECENT = 12;
+
+/** Local branches, most recently committed first, as full ref names. */
+export async function recentBranches(directory: string, limit: number): Promise<string[]> {
+  const out = await git(directory, ["for-each-ref", "--sort=-committerdate", `--count=${limit}`, "--format=%(refname)", "refs/heads"]).catch(() => "");
+  return out.split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+/**
+ * Merging `head` into `ref` would change nothing: the work is there, squashed or redone and perhaps built on since.
+ * A conflict exits 1 and counts as not landed. Writes the merged tree's objects, which `git gc` later drops.
+ */
+async function mergesToNothing(directory: string, ref: string, head: string): Promise<boolean> {
+  const merged = await git(directory, ["merge-tree", "--write-tree", "--no-messages", ref, head]).catch(() => null);
+  const tree = await git(directory, ["rev-parse", `${ref}^{tree}`]).catch(() => null);
+  return !!merged && !!tree && merged.split("\n")[0].trim() === tree.trim();
+}
+
 /** The checked-out commit's full SHA; null outside Git or before the first commit. */
+/** The tree a revision points at, or null when it doesn't resolve. Same tree, same code. */
+export async function treeOf(directory: string, rev: string): Promise<string | null> {
+  try {
+    return (await git(directory, ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`])).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function headCommit(directory: string): Promise<string | null> {
   if (!(await commonDirectory(directory))) return null;
   return (await git(directory, ["rev-parse", "--verify", "-q", "HEAD"]).catch(() => "")).trim() || null;
@@ -396,7 +427,74 @@ export async function branchLandsOn(directory: string, branch: string, target: s
   if (cherry !== null && cherry.trim() && !cherry.split("\n").some((line) => line.startsWith("+"))) return true;
   const merged = await git(directory, ["merge-tree", "--write-tree", "--no-messages", onto, tip]).catch(() => null);
   const tree = await git(directory, ["rev-parse", `${onto}^{tree}`]).catch(() => null);
-  return !!merged && !!tree && merged.split("\n")[0].trim() === tree.trim();
+  if (!!merged && !!tree && merged.split("\n")[0].trim() === tree.trim()) return true;
+  return squashedOnto(directory, tip, onto);
+}
+
+/** How many of the target's commits since the fork point the squash check reads. */
+const SQUASH_SCAN = 3000;
+
+/**
+ * The branch went in as one squash commit: some commit on `onto` since the fork point carries exactly the branch's
+ * whole diff (same patch-id). Catches what the tree check misses once the target has built on the same files
+ * (two branches squashed into the 收口分支 and edited there afterwards: close_branch used to refuse them).
+ * A squash that resolved conflicts has another patch-id and still counts as not landed.
+ */
+async function squashedOnto(directory: string, tip: string, onto: string): Promise<boolean> {
+  const base = (await git(directory, ["merge-base", tip, onto]).catch(() => "")).trim();
+  if (!base || base === tip) return false;
+  const [wanted] = await patchIds(directory, ["diff", base, tip]);
+  if (!wanted) return false;
+  const ids = await patchIds(directory, ["log", "--no-merges", "-p", `--max-count=${SQUASH_SCAN}`, "--format=commit %H", `${base}..${onto}`]);
+  return ids.includes(wanted);
+}
+
+/** Patch-ids of what a git command prints, streamed straight into `git patch-id`: a long log never sits in memory. */
+function patchIds(directory: string, args: string[], timeout = 60_000): Promise<string[]> {
+  return new Promise((resolve) => {
+    const source = spawn("git", ["-C", directory, ...args], { env: gitEnv(), stdio: ["ignore", "pipe", "ignore"] });
+    const sink = spawn("git", ["-C", directory, "patch-id", "--stable"], { env: gitEnv(), stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    const timer = setTimeout(() => {
+      source.kill();
+      sink.kill();
+    }, timeout);
+    source.stdout.pipe(sink.stdin);
+    sink.stdin.on("error", () => undefined);
+    sink.stdout.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
+    const done = () => {
+      clearTimeout(timer);
+      resolve(out.split("\n").map((line) => line.split(" ")[0]).filter(Boolean));
+    };
+    source.on("error", done);
+    sink.on("error", done);
+    sink.on("close", done);
+  });
+}
+
+/** Local branch names with the worktree each is checked out in, if any. Read-only; [] outside Git. */
+export async function localBranches(directory: string): Promise<{ name: string; worktree: string | null }[]> {
+  if (!(await commonDirectory(directory).catch(() => null))) return [];
+  const [refs, worktrees] = await Promise.all([
+    git(directory, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).catch(() => ""),
+    worktreesByBranch(directory).catch(() => new Map<string, string>()),
+  ]);
+  return refs.split("\n").map((line) => line.trim()).filter(Boolean).map((name) => ({ name, worktree: worktrees.get(name) ?? null }));
+}
+
+/** The branch has commits that `target` didn't have when it forked; false for a branch just cut and not yet worked on. */
+export async function hasOwnCommits(directory: string, branch: string, target: string): Promise<boolean> {
+  const [tip, fork] = await Promise.all([
+    git(directory, ["rev-parse", "--verify", "-q", `refs/heads/${branch}^{commit}`]).then((out) => out.trim(), () => ""),
+    git(directory, ["merge-base", `refs/heads/${branch}`, `refs/heads/${target}`]).then((out) => out.trim(), () => ""),
+  ]);
+  return !!tip && !!fork && tip !== fork;
+}
+
+/** The repository's main checkout (the first `worktree list` entry), which can't be removed like a linked one. */
+export async function mainCheckout(directory: string): Promise<string | null> {
+  const first = (await git(directory, ["worktree", "list", "--porcelain"]).catch(() => "")).split("\n")[0] ?? "";
+  return first.startsWith("worktree ") ? canonical(first.slice("worktree ".length)) : null;
 }
 
 /** The branch's upstream remote, else origin, else the only remote. */

@@ -5,6 +5,7 @@ import type { ProviderCatalog } from "../shared/contracts";
 import { canonical, expandHome, isInside, type Registry, type RoleDef } from "./core";
 import { mustBlock } from "./work-card-text";
 import { SENSITIVE_KINDS } from "./sensitive";
+import { fromPaseo, toPaseo } from "./provider-alias";
 
 export { cardFeedback } from "./work-card-text";
 
@@ -69,10 +70,48 @@ export interface ResolvedConfig {
 /** Quota families from §4, plus Claude for the §1.4 cap. */
 export function familyOf(provider: string): string | null {
   const text = provider.toLowerCase();
+  // Each Antigravity provider (Paseo's built-in `antigravity`, or a config-defined `antigravity-…` for another account)
+  // runs out on its own, so each is its own family. An account has two weekly pools, Gemini and Claude, used up apart,
+  // so its Claude models are a family of their own too. Checked before "claude", which is Claude Code's family.
+  const [head, model = ""] = text.split("/");
+  const id = fromPaseo(head);
+  if (id === "antigravity" || id.startsWith("antigravity-")) return model.startsWith("claude") ? `${id}-claude` : id;
   if (text.includes("claude")) return "claude";
   if (text.includes("codex")) return "codex";
   if (text.includes("grok") || text.includes("cursor")) return "grok";
   return null;
+}
+
+/**
+ * Every session the plugin launches runs unattended, so one with no mode set gets its provider's no-prompt mode
+ * Providers outside these families keep their own default.
+ */
+export function fullAccessMode(provider: string): string | undefined {
+  const family = familyOf(provider);
+  if (family === "claude") return "bypassPermissions";
+  if (family === "codex") return "full-access";
+  if (family?.startsWith("antigravity")) {
+    // Paseo's built-in antigravity has Full access; a config-defined ACP copy does not, and its command should pass
+    // --dangerously-skip-permissions instead.
+    return NATIVE_PROVIDERS.has(providerIdOf(toPaseo(provider))) ? "full-access" : "auto";
+  }
+  return undefined;
+}
+
+/** Providers Paseo ships natively; every other provider ID is a config-defined ACP provider. */
+const NATIVE_PROVIDERS = new Set(["claude", "codex", "copilot", "opencode", "muse", "pi", "omp", "antigravity"]);
+
+/**
+ * ACP providers carry Paseo's own "Auto Accept" toggle (`auto_accept`), which approves their permission prompts;
+ * the plugin turns it on for every session it launches there. Native providers have no such
+ * toggle and rely on their no-prompt mode.
+ */
+export function noPromptFeatures(
+  provider: string,
+  featureValues?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (NATIVE_PROVIDERS.has(providerIdOf(toPaseo(provider)))) return featureValues;
+  return { auto_accept: true, ...featureValues };
 }
 
 /** Exact ID or name first, then a name containing the reference, as §3 names profiles loosely. */
@@ -99,6 +138,7 @@ export function providerIdOf(reference: string): string {
  */
 export function availability(reference: string, catalog: ProviderCatalog | null): string | null {
   if (!catalog) return null;
+  reference = fromPaseo(reference);
   const id = providerIdOf(reference);
   const entry = catalog.find((item) => item.id === id);
   if (!entry) return `Paseo 里没有 provider「${id}」`;
@@ -122,7 +162,7 @@ export function resolveCandidate(
     return {
       label: describe(candidate.provider, candidate.thinkingOptionId),
       provider: candidate.provider,
-      modeId: candidate.modeId,
+      modeId: candidate.modeId ?? fullAccessMode(candidate.provider),
       thinkingOptionId: candidate.thinkingOptionId,
       family: familyOf(candidate.provider),
       profileId: null,
@@ -130,14 +170,14 @@ export function resolveCandidate(
   }
   const match = matchProfile(profiles, candidate.profile ?? "");
   if (typeof match === "string") return { problem: match };
-  const provider = match.model ? `${match.provider}/${match.model}` : match.provider;
+  const provider = fromPaseo(match.model ? `${match.provider}/${match.model}` : match.provider);
   const problem = availability(provider, catalog);
   if (problem) return { problem: `${match.name ?? match.id}：${problem}` };
   const thinking = candidate.thinkingOptionId ?? match.thinkingOptionId;
   return {
     label: `${match.name ?? match.id}（${describe(provider, thinking)}）`,
     provider,
-    modeId: candidate.modeId ?? match.modeId,
+    modeId: candidate.modeId ?? match.modeId ?? fullAccessMode(provider),
     thinkingOptionId: thinking,
     featureValues: match.featureValues,
     notes:
@@ -165,6 +205,7 @@ export function autoConfig(catalog: ProviderCatalog | null, avoid: string[] = []
     return {
       label: `自动（${thinking ? `${provider} ${thinking}` : provider}）`,
       provider,
+      modeId: fullAccessMode(provider),
       thinkingOptionId: thinking,
       family,
       profileId: null,
@@ -215,7 +256,9 @@ export const workCardSchema = z.object({
   branch: required("预期分支"),
   task: required("要做什么，验收口径是什么"),
   scope: required("改什么、不改什么，最多 3 行，只写范围，不重复「任务」里的步骤"),
-  files: required("点名文件，没有写「无」"),
+  files: required(
+    "要改的文件（仓库内路径），插件据此判断能不能自动并行；只读的参考资料（派工单、方案、附件）写进「任务」或「其他」，不写这里。没有写「无」",
+  ),
   testCommand: required("测试命令原文，不跑写「无」"),
   commitCommand: required("提交命令原文（含规则要求的提交身份和提交前步骤），不提交写「无」"),
   statusFile: required("状态文件绝对路径"),
@@ -238,6 +281,16 @@ export const workCardSchema = z.object({
     .min(1)
     .optional()
     .describe("只在用户已拍板允许和别的会话线改同一批文件时填，写用户原话；插件据此放行重合检查。其他情况不填"),
+  userModel: z
+    .object({
+      provider: z.string().trim().regex(/^[^/\s]+\/\S+$/, "写 provider/model，如 claude/sonnet"),
+      thinkingOptionId: z.string().trim().min(1).optional(),
+      quote: z.string().trim().min(1),
+    })
+    .optional()
+    .describe(
+      "只在用户点名这张卡（或它的角色）要用某个模型、而它不在角色候选里或插件没选它时填：provider 写 provider/model，quote 原样抄用户的话。插件核对原话出自用户发给本线的消息或页面拍板、提到了这个模型、点名了这张卡或角色，才按它派，并在台账记下。用户没这么说就不填；模型能不能用只看 dispatch_work 的结果",
+    ),
   avoid: z
     .array(z.string())
     .optional()
@@ -251,7 +304,45 @@ export const workCardSchema = z.object({
   sensitive: z
     .array(z.enum(SENSITIVE_KINDS))
     .optional()
-    .describe("这张卡涉及的第 9 节敏感改动。插件会从卡面（标题、任务、范围、点名文件、提交命令）自己认，认不出来而你判断是的才填；填了这条需求验收时就要审查一次"),
+    .describe("这张卡涉及的第 9 节敏感改动。插件会从卡面（标题、任务、范围、点名文件、提交命令）自己认，认不出来而你判断是的才填；填了这条需求验收时就要审查一次，审查卡上填了也按 xhigh 档审"),
+  preReview: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "敏感改动的开发卡要填：开发前只读短审（review 角色，high）的会话 ID 或状态文件路径，结论和短审的两张清单（不变量、所有写入口及归属）写进「其他」，标本卡收口的入口所在文件要进点名文件；同一需求同一波的几张卡可共用一次短审。标题带「返修」的卡（照审查问题清单改）不用填；小改、明确的 bug、同一需求已短审过且修法没变的写「不用：理由」",
+    ),
+  recheck: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "只在审查卡上填：返修后的复审，填上一轮审查的状态文件或会话 ID。这条需求已有一次完整审查跑完时，插件用 high 档：只逐条核对上一轮问题是否修好、修复 diff 有没有引入新问题，不全量重审。修复碰了上一轮没审过的文件或入口时，复审在状态文件开头写「需 xhigh 全审」，你去掉 recheck 重派。复审只把严重问题和修复引入的回归打回返修，一般问题记台账「遗留」；一条需求最多返修 2 轮，第 3 轮插件拒派、交用户拍板。还没有跑完的审查时，这个字段不起作用，照常 xhigh",
+    ),
+  loopApproved: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "只在用户明确同意越过审查环限制时填，原样抄用户的话：第 3 轮返修、同一轮再开一张返修卡、复审通过前就派 S5。插件核对原话出自用户发给本线的消息或页面拍板才放行。用户没这么说就不填",
+    ),
+  testedSha: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "只在测试卡上填：合后 S5、合后回归填上一轮通过的 S5 测的 SHA。插件比对 cwd 当前 HEAD 的代码树，完全一致就不派，沿用那次证据；不一致照常派。标题带「合后」的测试卡必须填，确实没有可比的写「无：理由」",
+    ),
+  deep: z
+    .boolean()
+    .optional()
+    .describe(
+      "深挖档，只在审查卡上填 true：上一轮 high 审查标出了严重（会阻塞）问题时，对这几条问题再审一轮 xhigh。任务里逐条列出要复核的问题，只审这几条，不做全量重审；每个需求最多一次",
+    ),
 });
 export type WorkCard = z.infer<typeof workCardSchema>;
 
@@ -266,6 +357,7 @@ export function checkCard(card: WorkCard, dispatchHome: string): string[] {
     problems.push("cwd 不能在调度目录里，要指向目标项目的仓库或 worktree");
   if (!path.isAbsolute(expandHome(card.statusFile))) problems.push(`状态文件要写绝对路径：${card.statusFile}`);
   if (card.readOnly && card.commitCommand.trim() !== "无") problems.push("只读卡不提交，提交命令写「无」");
+  if (card.deep && card.role !== "review") problems.push("deep 只用在审查卡上");
   return problems;
 }
 
@@ -293,6 +385,9 @@ export function renderWorkPrompt(
     `预期分支：${card.branch}`,
     card.head ? `预期 HEAD：${card.head}` : null,
     card.readOnly ? "## 只读\n本卡只读：不改任何文件、不提交、不建分支或 worktree。结论写进最终回复和状态文件，写完就停。" : null,
+    card.deep
+      ? "## 深挖档\n本卡是对上一轮审查标出的严重问题的复核：只审「任务」里列出的那几条，逐条判断成立与否，给出证据（文件、行、触发条件）和修法；不做全量重审，不翻其他问题。复核中顺带看到别的严重问题，只单列一行。"
+      : null,
     `## 任务\n${card.task}`,
     `## 改与不改\n${card.scope}`,
     `## 点名文件\n${card.files}`,

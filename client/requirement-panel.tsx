@@ -227,7 +227,11 @@ function Panel({ params, navigation }: PluginAgentPanelProps) {
         ) : null}
         <Button small variant="ghost" icon="NotebookText" label="台账" onPress={() => setDoc({ path: lane.ledger.path, title: `台账 · ${laneLabel(lane)}` })} />
       </View>
-      {gate?.kind === "archive" ? <Text style={s.muted}>需求做完了。到侧边栏「调度员」页归档，释放名额。</Text> : null}
+      {gate?.kind === "archive" ? (
+        <Text style={s.muted}>
+          {gate.label === "已交接，可归档" ? "这条线已交给新的会话线接手。" : "需求做完了。"}到侧边栏「调度员」页归档，释放名额。
+        </Text>
+      ) : null}
 
       <Decisions lane={lane} dispatcherId={dispatcherId} />
       <DecidedForYou lane={lane} openAgent={navigation ? (agentId) => navigation.openAgent({ agentId }) : undefined} />

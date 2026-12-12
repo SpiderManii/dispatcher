@@ -23,8 +23,11 @@ export interface WatchedWorker {
   statusFile?: string | null;
 }
 
-/** "reply" is not about a worker: it carries the user's answer from the page, sharing the queue's idle wait and delivery check. */
-export type NoticeKind = "ended" | "interrupted" | "failed" | "stuck" | "gone" | "canceled" | "reply";
+/**
+ * "reply" is not about a worker: it carries the user's answer from the page, sharing the queue's idle wait and delivery check.
+ * "long" is about a worker still running: it has used more input tokens than a card should (codex-usage.ts).
+ */
+export type NoticeKind = "ended" | "interrupted" | "failed" | "stuck" | "gone" | "canceled" | "refused" | "reply" | "long";
 
 export interface PendingNotice {
   workerId: string;
@@ -57,6 +60,8 @@ export interface WatchState {
    * without this a rework round or a question from the user came back as a stranger: no title, no status file.
    */
   known?: Record<string, KnownWorker>;
+  /** Status file path -> fingerprint of the content last put in a notice, so an unchanged file is not attached again. */
+  sentStatus?: Record<string, string>;
 }
 
 export interface KnownWorker {
@@ -69,6 +74,8 @@ export interface KnownWorker {
   dispatchedAt?: number;
   /** The card's 点名文件, relative to the repository root, so a parallel card in the same lane can be checked against it. */
   files?: string[];
+  /** Long-session alerts already sent: 1 past the limit, 2 past twice the limit. Rework is not sent back to such a session. */
+  long?: number;
 }
 
 /** A week is far longer than any task card; older entries only grow the file. */
@@ -81,6 +88,9 @@ export interface RunningWorker {
   title: string | null;
   lastActivityAt: string | null;
   turnStartedAt: string | null;
+  /** The provider's own session id (Codex: the thread id), for reading what the session has cost. */
+  sessionId?: string | null;
+  createdAt?: string | null;
 }
 
 export interface NoticeTarget {
@@ -127,6 +137,10 @@ export interface WatchIo {
    * (the dispatcher, a launch), "user" when someone typed it. null when it can't be read.
    */
   turnOpener?(workerId: string): Promise<"agent" | "user" | null>;
+  /** Input tokens a running worker has used so far; null when its provider doesn't tell (only Codex does today). */
+  workerUsage?(worker: RunningWorker): Promise<{ inputTokens: number } | null>;
+  /** Input tokens past which a worker gets the long-session alert; LONG_SESSION_TOKENS when not set. */
+  longSessionTokens?: number;
   /** Appends to the lane's event timeline, which the page shows and which survives reloads. */
   event?(parentAgentId: string, event: { kind: NoticeKind; workerId: string; title: string | null; detail: string | null; provider?: string }): void;
   log(line: string): void;
@@ -145,6 +159,27 @@ export const MAX_INLINE_STATUS = 3_000;
  * Rework finishing a few times in half an hour is normal; more than that gets one warning, then silence.
  */
 export const MAX_ENDED_NOTICES = 3;
+/** A status file over MAX_INLINE_STATUS still gets its opening (the conclusion comes first) attached, this long. */
+export const STATUS_HEAD = 1_200;
+/**
+ * A worker past this many input tokens (cached ones included) gets one alert, and one more at twice it: the few
+ * sessions past it take a large share of the quota. `limits.longSessionTokens` in the registry overrides it.
+ */
+export const LONG_SESSION_TOKENS = 8_000_000;
+
+/** Cheap content fingerprint; collisions only mean one repeat notice carries the file again. */
+export function fingerprint(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i++) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `${text.length}:${hash}`;
+}
+
+/** The opening of a long status file, cut at a line end. */
+export function statusHead(content: string): string {
+  const cut = content.slice(0, STATUS_HEAD);
+  const end = cut.lastIndexOf("\n");
+  return (end > STATUS_HEAD / 2 ? cut.slice(0, end) : cut).trim();
+}
 export const REPEAT_WINDOW_MS = 30 * 60_000;
 
 const BUSY = new Set(["initializing", "running"]);
@@ -175,9 +210,27 @@ function describe(notice: PendingNotice): string {
       return "会话已不存在";
     case "canceled":
       return "部署卡被取消。取消只结束本机进程，它经 ssh 在服务器上启动的脚本可能还在跑。先派部署角色只读核对：目标服务的镜像、启动时间、环境变量，以及服务器上残留的部署进程（ps）。按实际线上状态决定下一步，不要当作什么都没发生";
+    case "refused":
+      return (
+        "插件已停掉并归档：它不是 dispatch_work 派的（create_agent 或 paseo run 开的，手工派），绕过了角色候选、审查档位和短审。" +
+        "worktree 里的改动还在。不要再手工开会话，换模型、复制插件标签都不行；用 dispatch_work 派，它拒派（备选都不可用）就排队等额度，" +
+        "或在台账「待用户拍板」写明哪张卡卡在哪个角色、等哪家额度，结束本轮等用户。用户点名要的模型填任务卡 userModel（原样抄原话）。" +
+        "台账里插件写的【手工派】条目只能由用户勾掉，你不要改"
+      );
     case "reply":
       return notice.detail ?? "";
+    case "long":
+      return (
+        `还在跑，${notice.detail ?? "累计输入已过长会话线"}。会话越长每次调用越贵：每次调用都把整段上下文重发一遍。` +
+        "不要打断它这一轮，也不要再往这个会话里加活：这一轮结束后，返修、补充一律派新卡（插件放行，不算这一轮多派的卡），新会话从小上下文开始。" +
+        "这张卡要是看起来还远没做完（状态文件没写、任务清单还剩一大半），等它这一轮结束后发消息让它把做完的部分提交、写状态文件收尾，剩下的拆成新卡派；不用回报用户"
+      );
   }
+}
+
+/** 12,345,678 → "1235 万". */
+function tenThousands(tokens: number): string {
+  return `${Math.round(tokens / 10_000)} 万`;
 }
 
 /** A worker that failed after writing its status file usually did the work: the session broke on the way out. */
@@ -186,7 +239,12 @@ function writtenNote(writtenAt: number): string {
   return `。不过状态文件是派出后（${clock}）写的，活很可能已经做完、只是收尾时会话断了：先按状态文件核对（SHA、命令原文、退出码、通过数），齐了就照常验收，不用重派；缺了再按第 10 节处理`;
 }
 
-function noticeLine(notice: PendingNotice, statuses: ReadonlyMap<string, string>, written: ReadonlyMap<string, number>): string {
+function noticeLine(
+  notice: PendingNotice,
+  statuses: ReadonlyMap<string, string>,
+  written: ReadonlyMap<string, number>,
+  sent: Readonly<Record<string, string>> = {},
+): string {
   const warning = notice.finalRepeat
     ? `。30 分钟内已结束 ${MAX_ENDED_NOTICES} 次，之后不再通知。不要再给它发消息；已验收的不用再管，反复醒来不是你发的就报告用户`
     : "";
@@ -195,12 +253,21 @@ function noticeLine(notice: PendingNotice, statuses: ReadonlyMap<string, string>
   const writtenAt = notice.kind === "failed" || notice.kind === "interrupted" ? written.get(notice.workerId) : undefined;
   const line = `- ${name(notice)}${origin}：${describe(notice)}${writtenAt ? writtenNote(writtenAt) : ""}${warning}`;
   const content = notice.statusFile ? statuses.get(notice.statusFile) : undefined;
-  return content ? `${line}\n  状态文件 ${notice.statusFile}（内容已附，不用再读）：\n${content.trim()}` : line;
+  // A long-session alert is about a worker still running: its status file is not the report yet.
+  if (!content || !notice.statusFile || notice.kind === "long") return line;
+  const sentBefore = sent[notice.statusFile];
+  if (sentBefore !== undefined && sentBefore === fingerprint(content))
+    return `${line}\n  状态文件 ${notice.statusFile} 自上次通知后没有更新，内容与上次相同，不再重复附上`;
+  if (content.length > MAX_INLINE_STATUS)
+    return `${line}\n  状态文件 ${notice.statusFile}（全文 ${[...content].length} 字，只附开头的结论；要看细节再读全文）：\n${statusHead(content)}`;
+  return `${line}\n  状态文件 ${notice.statusFile}（内容已附，不用再读）：\n${content.trim()}`;
 }
 
 export const MAX_LISTED_DECISIONS = 8;
 
-function staleDecisionPart(workers: PendingNotice[], open: readonly string[]): string[] {
+function staleDecisionPart(workers: PendingNotice[], all: readonly string[]): string[] {
+  // 【手工派】 items are the user's to close: they are not offered to the dispatcher as maybe moot.
+  const open = all.filter((text) => !text.includes("【手工派】"));
   if (open.length === 0 || !workers.some((notice) => notice.kind === "ended" || notice.kind === "failed" || notice.kind === "canceled"))
     return [];
   const clip = (text: string) => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
@@ -219,6 +286,8 @@ export function noticeText(
   openDecisions: readonly string[] = [],
   /** Workers whose status file was written after they were dispatched, and when. */
   written: ReadonlyMap<string, number> = new Map(),
+  /** Status file path -> fingerprint of what the dispatcher was last sent. */
+  sent: Readonly<Record<string, string>> = {},
 ): string {
   const replies = notices.filter((notice) => notice.kind === "reply");
   const workers = notices.filter((notice) => notice.kind !== "reply");
@@ -239,7 +308,7 @@ export function noticeText(
   return [
     ...(replyPart.length ? [...replyPart, ""] : []),
     "【执行会话状态通知】",
-    ...workers.map((notice) => noticeLine(notice, statuses, written)),
+    ...workers.map((notice) => noticeLine(notice, statuses, written, sent)),
     "标了「本线 dispatch_work 派出」的属于本线，台账里没有就补上，照常核验。其余的先确认在本线台账里，不在就回报用户，不要接管。",
     "被中断：发消息让它接着做，不重派、不算返修次数。已结束：看状态文件，按第 8 节核验后派下一步。失败、不存在或状态文件缺字段：按第 10 节处理或报阻塞。疑似卡死：按第 6 节看末尾几行再判断。不自己排查。",
     ...staleDecisionPart(workers, openDecisions),
@@ -264,7 +333,7 @@ async function readStatuses(notices: PendingNotice[], io: WatchIo): Promise<Map<
     if (!statusFile || statuses.has(statusFile)) continue;
     try {
       const content = await io.readStatusFile(statusFile);
-      if (content && content.length <= MAX_INLINE_STATUS) statuses.set(statusFile, content);
+      if (content) statuses.set(statusFile, content);
     } catch {
       // The dispatcher can still open the file itself; a notice must not fail because of this.
     }
@@ -321,6 +390,25 @@ export function recordDispatched(
   }
 }
 
+/** Tells the lane's dispatcher that a session it started around dispatch_work was stopped (hand-launch.ts). */
+export function queueRefused(
+  state: WatchState,
+  worker: { id: string; title: string | null; provider: string; parentAgentId: string },
+  io: WatchIo,
+): void {
+  delete state.workers[worker.id];
+  state.notices.push({
+    workerId: worker.id,
+    title: worker.title,
+    provider: worker.provider,
+    parentAgentId: worker.parentAgentId,
+    kind: "refused",
+    detail: null,
+    attempts: 0,
+  });
+  io.log(`待通知 refused ${worker.provider} worker=${worker.id}`);
+}
+
 /** Queues the user's answer for a lane; it goes out with the next delivery, once the dispatcher is idle. */
 export function queueReply(state: WatchState, reply: { laneAgentId: string; text: string }, io: WatchIo): void {
   state.notices.push({
@@ -373,6 +461,9 @@ function queue(
 ) {
   if (kind !== "reply") io.event?.(worker.parentAgentId, { kind, workerId: id, title: worker.title, detail, provider: worker.provider });
   let finalRepeat = false;
+  // One undelivered 「ended」 already tells the dispatcher this worker finished; a second adds nothing.
+  if (kind === "ended" && state.notices.some((notice) => notice.workerId === id && notice.kind === "ended" && !notice.messageId))
+    return io.log(`合并通知：${id} 已有一条没送出的结束通知`);
   if (kind === "ended") {
     const endings: Record<string, number[]> = {};
     for (const [other, times] of Object.entries(state.endings ?? {})) {
@@ -444,6 +535,10 @@ export function isDeployWorker(title: string | null | undefined): boolean {
 
 export function endedWithError(reply: string | null): { kind: "interrupted" | "failed"; detail: string } | null {
   const line = reply?.trim().split("\n")[0]?.trim() ?? "";
+  // Antigravity ends the turn with "⚠ Individual quota reached … Resets in 128h…" and no "Error:"; read as a finished
+  // card, the account never cools down and the same card keeps going to it.
+  const bare = line.replace(/^[\s\u26a0\ufe0f]+/u, "");
+  if (/^(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)\b/i.test(bare)) return { kind: "failed", detail: bare };
   if (!/^Error:/i.test(line)) return null;
   const detail = line.replace(/^Error:\s*/i, "");
   return { kind: /RetriableError/i.test(detail) ? "interrupted" : "failed", detail };
@@ -539,8 +634,10 @@ async function deliverNotices(state: WatchState, io: WatchIo): Promise<void> {
     for (const notice of notices) notice.messageId = messageId;
     try {
       const open = (await io.openDecisions?.(target.laneId).catch(() => [])) ?? [];
-      const text = noticeText(notices, await readStatuses(notices, io), open, await writtenSinceDispatch(notices, io));
+      const statuses = await readStatuses(notices, io);
+      const text = noticeText(notices, statuses, open, await writtenSinceDispatch(notices, io), state.sentStatus ?? {});
       await io.send(target.agentId, text, messageId);
+      for (const [file, content] of statuses) (state.sentStatus ??= {})[file] = fingerprint(content);
       remove();
       io.log(`已通知 ${target.agentId} lane=${target.laneId}：${ids()}`);
     } catch (error) {
@@ -553,6 +650,29 @@ async function deliverNotices(state: WatchState, io: WatchIo): Promise<void> {
   }
 }
 
+/**
+ * Alerts the dispatcher once when a running worker passes the long-session limit, and once more at twice it. The level
+ * is kept with what is known about the worker, so a later turn (rework sent back to it) does not repeat an alert.
+ */
+async function checkLong(state: WatchState, running: RunningWorker, io: WatchIo): Promise<void> {
+  if (!io.workerUsage) return;
+  const usage = await io.workerUsage(running).catch(() => null);
+  if (!usage) return;
+  const limit = io.longSessionTokens ?? LONG_SESSION_TOKENS;
+  const level = usage.inputTokens >= 2 * limit ? 2 : usage.inputTokens >= limit ? 1 : 0;
+  if (level <= (state.known?.[running.id]?.long ?? 0)) return;
+  remember(state, running.id, { long: level }, io);
+  const worker = state.workers[running.id];
+  if (!worker) return;
+  const over = level === 2 ? `，已是长会话线（${tenThousands(limit)}）的两倍` : `，过了长会话线（${tenThousands(limit)}）`;
+  queue(state, running.id, worker, "long", `累计输入 ${tenThousands(usage.inputTokens)} token（含缓存）${over}`, io);
+}
+
+/** Workers that got a long-session alert: rework for their card goes to a new session, not back to them. */
+export function longWorkers(state: WatchState): Set<string> {
+  return new Set(Object.entries(state.known ?? {}).flatMap(([id, known]) => ((known.long ?? 0) > 0 ? [id] : [])));
+}
+
 /** One pass. If the running list can't be read this throws before changing anything, so no worker is reported as ended by mistake. */
 export async function scanWorkers(state: WatchState, io: WatchIo): Promise<void> {
   const running = await io.runningWorkers();
@@ -561,6 +681,7 @@ export async function scanWorkers(state: WatchState, io: WatchIo): Promise<void>
     if (!(await io.findTarget(worker.parentAgentId))) continue;
     seen.add(worker.id);
     updateRunning(state, worker, io);
+    await checkLong(state, worker, io);
   }
   for (const [id, worker] of Object.entries(state.workers)) {
     if (!seen.has(id)) await settleStopped(state, id, worker, io);

@@ -1,4 +1,4 @@
-// The changes §9 of the rules calls 敏感 (鉴权、迁移、密钥、对外接口格式), read off the task cards the dispatcher sends
+// The changes §9 of the rules calls 敏感 (鉴权、迁移、密钥、对外接口格式、并发、钱路), read off the task cards the dispatcher sends
 // out, and whether the one review §9 asks of them has happened. The dispatcher judges the 档位 itself and never writes
 // it down; this is the plugin's own check, so a sensitive change cannot reach 待合回 unreviewed unless the user says so.
 
@@ -41,6 +41,19 @@ const WORDS: { kind: SensitiveKind; re: RegExp; unless?: RegExp; unlessBefore?: 
     unlessBefore: /(?:已有|现有|当前|已登录的?|浏览器(?:里|的|中)?|复用|带着?|保持|沿用|用|借用|需要|有)[^，。；、]{0,8}$/,
   },
   { kind: "接口格式", re: /接口格式|返回格式|响应格式|请求格式|返回结构|响应结构|请求结构|返回形态|响应形态|字段改名|改字段名|重命名字段|对外接口|接口契约|\bbreaking change\b/gi },
+  // A few false hits are cheaper than a missed race. 「并行」 is the dispatcher's own planning word and is not matched.
+  // Concurrency tests run or kept as they are: 「并发测试」. A lock file is not a lock: package-lock.json, yarn.lock (the lookbehind).
+  {
+    kind: "并发",
+    re: /并发|竞态|加锁|互斥|事务|幂等|死锁|\brace[\s-]condition|\bmutex\b|(?<![\w.\/-])lock(?:s|ing)?\b|\btransactions?\b|\bidempoten\w*|\bdeadlock|\bconcurren(?:t|cy)\b/gi,
+    unless: /^\s*(?:专项|测试|用例|单测|压测|压力测试|回归|相关测试)/,
+  },
+  // Money paths. Display-only mentions are still caught on purpose; test-only ones are not.
+  {
+    kind: "钱路",
+    re: /支付|扣费|扣款|退款|计费|余额|充值|结算|账单|金额|付款|收款|钱包|\bpayments?\b|\bbilling\b|\brefunds?\b|\binvoices?\b|\bcharg(?:e|es|ed|ing)\b|\bwallet\b/gi,
+    unless: /^\s*(?:专项|测试|用例|单测|回归|相关测试)/,
+  },
 ];
 
 /**
@@ -81,6 +94,7 @@ const PATHS: { kind: SensitiveKind; re: RegExp }[] = [
   { kind: "接口格式", re: /\.proto$/ },
   { kind: "接口格式", re: /(^|\/)_types\.py$/ },
   { kind: "接口格式", re: /(^|\/)api\/schemas?\// },
+  { kind: "钱路", re: /(^|[^a-z])(billing|payments?|invoices?|refunds?|wallet)(?![a-z])/ },
 ];
 
 /** Pictures and styles: a login page's background is not 鉴权. */
